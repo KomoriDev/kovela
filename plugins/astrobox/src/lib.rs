@@ -114,6 +114,12 @@ struct State {
     selected: Option<usize>,
     pending: Option<Pending>,
     message: String,
+    /// 横幅语气：错误、进行中、成功或普通提示。
+    tone: theme::Tone,
+    /// iOS 蓝牙冲突说明默认收起，用户点开后保持展开。
+    ios_hint_open: bool,
+    /// 正在进行的查询是不是账号查询（决定哪个按钮显示「查询中」）。
+    account_lookup: bool,
     device_note: String,
     scan_gen: u32,
     scan_tries: u32,
@@ -151,6 +157,9 @@ const PURCHASE_EVENT: &str = "purchase";
 const WEBSITE_EVENT: &str = "website";
 
 const SERVICE_STATUS_EVENT: &str = "service-status";
+/// 展开 / 收起 iOS 连接说明。和流程无关，锁定时也能点。
+const IOS_HINT_EVENT: &str = "ios-hint";
+const IOS_HINT_TEXT: &str = "小米运动健康会和 AstroBox 抢占手环的蓝牙连接。请打开 iPhone「设置」，找到「小米运动健康」，关闭其中的「蓝牙」权限，然后在后台划掉小米运动健康，再回到 AstroBox 连接手环。";
 const SERVICE_CHECK_PAYLOAD: &str = "service-check";
 const SERVICE_CHECK_DELAY_MS: u64 = 60_000;
 /// 查询订单与激活的延迟启动载荷。宿主只在导出返回后才绘制界面，点击处理器
@@ -371,6 +380,7 @@ fn enter_offline() {
         s.message = if s.pending.as_ref().is_some_and(|p| p.phase == Phase::Complete) {
             "激活成功，许可证已保存在手环".into()
         } else { String::new() };
+        s.tone = theme::Tone::Success;
     });
     render();
 }
@@ -403,8 +413,10 @@ async fn copy_offline_request() {
         Ok(text) => text,
         Err(error) => { show(error); return; }
     };
-    let result = clipboard::write_text(text).await;
-    show(match result { Ok(()) => "申请已复制".into(), Err(error) => error });
+    match clipboard::write_text(text).await {
+        Ok(()) => notify("申请已复制，粘贴到爱发电私信发给创作者即可", theme::Tone::Success),
+        Err(error) => show(error),
+    }
 }
 
 fn remember_license(payload: &str) {
@@ -469,38 +481,93 @@ async fn import_offline_license() {
     }
 }
 
-fn device_control(
+/// 宿主把只能在历史记录里找到的设备标成「· 历史」：展示时拆成名称与状态。
+fn device_label(addr: &str, name: &str) -> (String, bool) {
+    let label = if name.trim().is_empty() { addr } else { name };
+    match label.strip_suffix(" · 历史") {
+        Some(base) => (base.to_string(), false),
+        None => (label.to_string(), true),
+    }
+}
+
+/// 手环卡片：一台直接展示，多台给下拉框，一台都没有就告诉用户怎么办。
+fn device_card(
     devices: &[(String, String)],
     selected: Option<usize>,
     note: &str,
     scanning: bool,
     disabled: bool,
 ) -> ui::Element {
-    let mut selector = theme::select("选择手环", "device-select")
-        .prop("value", &selected.map(|index| index.to_string()).unwrap_or_default())
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-    for (index, (addr, name)) in devices.iter().enumerate() {
-        let label = if name.trim().is_empty() { addr } else { name };
-        selector = selector.child(ui::Element::new(ui::ElementType::Option, Some(label))
-            .prop("value", &index.to_string()));
+    let refresh = theme::icon_button(icons::REFRESH, "刷新设备", "refresh", disabled || scanning);
+    let card = theme::card().child(theme::card_header(icons::WATCH, "写入到这台手环", Some(refresh)));
+    match devices {
+        [] if scanning => card.child(theme::banner("正在读取设备列表…", theme::Tone::Progress, None)),
+        [] => card
+            .child(theme::banner(
+                if note.is_empty() { "还没有读取到手环" } else { note },
+                theme::Tone::Info,
+                None,
+            ))
+            .child(theme::label("在 AstroBox 首页连接手环，然后点右上角的刷新。")),
+        [(addr, name)] => {
+            let (label, connected) = device_label(addr, name);
+            let detail = if scanning {
+                "正在刷新…"
+            } else if connected {
+                "已连接"
+            } else {
+                "历史设备 · 当前未连接，激活前请先连接"
+            };
+            card.child(theme::device_row(&label, detail, connected && !scanning))
+        }
+        _ => {
+            let mut selector = theme::select("选择手环", "device-select")
+                .prop("value", &selected.map(|index| index.to_string()).unwrap_or_default());
+            for (index, (addr, name)) in devices.iter().enumerate() {
+                let (label, connected) = device_label(addr, name);
+                let label = if connected { label } else { format!("{label}（未连接）") };
+                selector = selector.child(ui::Element::new(ui::ElementType::Option, Some(&label))
+                    .prop("value", &index.to_string()));
+            }
+            card.child(gate(selector, disabled))
+                .child(theme::label(if scanning { "正在刷新…" } else { note }))
+        }
     }
-    let mut control = ui::Element::new(ui::ElementType::Div, None)
+}
+
+/// iOS 上小米运动健康会和 AstroBox 抢手环的蓝牙连接，连不上时多半是它占着。
+/// 文案与合成大西瓜自定义工具、口袋台球的 AstroBox 应用介绍一致；默认收起，
+/// 只占一行，需要时再点开。
+fn ios_hint(open: bool) -> ui::Element {
+    theme::disclosure(icons::SMARTPHONE, "用 iPhone？连不上手环先看这里", IOS_HINT_TEXT, open, IOS_HINT_EVENT)
+}
+
+/// 横幅：没有消息就不画。「进行中」只在确实有动作在跑时才转圈。
+fn message_banner(message: &str, tone: theme::Tone, working: bool) -> Option<ui::Element> {
+    if message.is_empty() {
+        return None;
+    }
+    Some(theme::banner(message, banner_tone(tone, working), None))
+}
+fn banner_tone(tone: theme::Tone, working: bool) -> theme::Tone {
+    if tone == theme::Tone::Progress && !working { theme::Tone::Info } else { tone }
+}
+
+/// 完成页：大对勾、标题、说明和一个收尾按钮。
+fn success_screen(page: ui::Element, title: &str, detail: &str, message: &str, event: &str) -> ui::Element {
+    let mut hero = ui::Element::new(ui::ElementType::Div, None)
         .flex()
         .flex_direction(ui::FlexDirection::Column)
+        .align_center()
         .gap(theme::space::TWO)
         .width_full()
-        .min_width(0)
-        .child(theme::label("手环"))
-        .child(theme::row(theme::space::TWO)
-            .child(gate(selector, disabled || devices.is_empty()))
-            .child(theme::icon_button(icons::REFRESH, "刷新设备", "refresh", disabled || scanning)));
-    if scanning {
-        control = control.child(theme::label("正在读取设备列表…"));
-    } else if !note.is_empty() {
-        control = control.child(theme::label(note));
+        .child(theme::hero(icons::CHECK, theme::Tone::Success))
+        .child(theme::headline(title))
+        .child(theme::supporting(detail));
+    if !message.is_empty() {
+        hero = hero.child(theme::label(message));
     }
-    control
+    page.child(hero).child(theme::filled_button("完成", event))
 }
 
 fn render_offline(root: &str) {
@@ -508,80 +575,113 @@ fn render_offline(root: &str) {
         let s = state.borrow();
         let Some(local) = s.offline.as_ref() else { return theme::page(); };
         let active = busy();
-        let picking_file = false;
         let phase = s.pending.as_ref().map(|p| p.phase);
         let complete = phase == Some(Phase::Complete);
         let importing = local.importing;
         let ready = s.pending.as_ref().and_then(|p| p.device_id.as_ref());
         let current = if complete { 3 } else if importing { 2 } else { 1 };
+        let product_name = offline::product_name(&local.product_id).unwrap_or(&local.product_id);
         let mut page = theme::page()
-            .child(theme::row(theme::space::TWO)
-                .child(theme::offline_steps(current))
-                .child(theme::chip("离线"))
-                .child(theme::more_menu(&[("返回在线", "return-online"), ("重新开始", "cancel")], active)))
-            .child(theme::headline(if complete { "激活完成" } else if importing { "导入许可证" } else { "离线申请" }));
-        if !s.message.is_empty() { page = page.child(theme::body(&s.message)); }
+            .child(theme::app_bar(
+                Some(("返回在线激活", "return-online", active)),
+                "离线激活",
+                vec![theme::more_menu(&[("返回在线激活", "return-online"), ("重新开始", "cancel")], active)],
+            ))
+            .child(theme::stepper(&["生成申请", "导入许可证"], current));
         if complete {
-            page = page.child(theme::body(offline::product_name(&local.product_id).unwrap_or(&local.product_id)));
-            return page.child(theme::filled_button("完成", "return-online"));
+            return success_screen(page, "离线激活完成", &format!("{product_name} 的许可证已保存在手环"), "", "return-online");
         }
         let mut products = theme::select("应用", "offline-product")
             .prop("value", &local.product_id);
         for (id, name) in offline::PRODUCTS {
             products = products.child(ui::Element::new(ui::ElementType::Option, Some(name)).prop("value", id));
         }
-        if !importing {
-            page = page.child(theme::label("爱发电订单号"))
-                .child(gate(theme::field("爱发电订单号", "order-input")
-                    .on(ui::Event::Blur, "order-input").prop("default-value", &s.order_no), active));
-        }
-        page = page.child(theme::label("应用")).child(gate(products, active));
-        if let Some(id) = ready {
-            let device_name = s.pending.as_ref().and_then(|p| s.devices.iter().find(|(addr, _)| *addr == p.addr))
-                .map(|(addr, name)| if name.trim().is_empty() { addr.as_str() } else { name.as_str() });
-            if let Some(name) = device_name { page = page.child(theme::label(name)); }
-            if !importing {
-                page = page.child(theme::label("设备码"))
-                    .child(theme::field("设备码", "device-code").height(72)
-                        .prop("default-value", id).prop("read-only", "true"));
-            }
-        } else {
-            page = page.child(device_control(&s.devices, s.selected, &s.device_note, s.scanning, active));
-        }
+        let products = gate(products, active);
+        let device_name = s.pending.as_ref()
+            .and_then(|p| s.devices.iter().find(|(addr, _)| *addr == p.addr))
+            .map(|(addr, name)| device_label(addr, name).0);
+        let banner = message_banner(&s.message, s.tone, active);
+
         if importing {
-            page = page.child(theme::row(theme::space::ONE)
-                    .child(theme::section("许可证").flex_grow(1.0))
-                    .child(theme::icon_button(icons::PASTE, "粘贴许可证", "offline-paste", active))
-                    .child(theme::icon_button(icons::FILE, "选择许可证文件", "offline-file", active)))
-                .child(gate(theme::field("KV1 授权串或许可证 JSON", "license-input")
+            page = page.child(theme::intro(
+                "导入许可证",
+                "选择创作者发来的 license.json，或直接粘贴许可证内容、KV1 授权串。",
+            ));
+            if let Some(banner) = banner { page = page.child(banner); }
+            let tools = theme::cluster(0)
+                .child(theme::icon_button(icons::PASTE, "粘贴许可证", "offline-paste", active))
+                .child(theme::icon_button(icons::FILE, "选择许可证文件", "offline-file", active));
+            page = page.child(theme::card()
+                .child(theme::card_header(icons::KEY, "许可证", Some(tools)))
+                .child(gate(theme::field("粘贴 KV1 授权串或许可证 JSON", "license-input")
                     .on(ui::Event::Blur, "license-input").height(128)
                     .prop("default-value", &local.license_input), active))
-                .child(gate(theme::filled_button(
-                    if picking_file { "选择文件中…" } else if phase == Some(Phase::Hello) { "连接中…" } else if active { "写入中…" } else { "导入并激活" },
-                    "offline-import"), active || (ready.is_none() && s.selected.is_none())))
-                .child(gate(theme::link("返回申请", "offline-request"), active));
-        } else if ready.is_some() {
+                .child(theme::labeled("许可证对应的应用", products, None)));
+            page = if ready.is_some() {
+                // 设备码已经读到：许可证只能写回这台手环，不再给切换设备的入口。
+                page.child(theme::card()
+                    .child(theme::card_header(icons::WATCH, "写入到这台手环", None))
+                    .child(theme::device_row(device_name.as_deref().unwrap_or("当前手环"), "已读取设备码", true)))
+            } else {
+                page.child(device_card(&s.devices, s.selected, &s.device_note, s.scanning, active))
+            };
+            let label = if phase == Some(Phase::Hello) { "正在连接手环…" } else if active { "正在写入…" } else { "导入并激活" };
+            page = page
+                .child(theme::primary(theme::filled_button(label, "offline-import"),
+                    active || (ready.is_none() && s.selected.is_none())))
+                .child(theme::centered(gate(theme::link("还没有许可证？返回申请", "offline-request"), active)))
+                .child(ios_hint(s.ios_hint_open));
+            return page;
+        }
+
+        if ready.is_some() {
+            page = page.child(theme::intro(
+                "把申请发给创作者",
+                "复制下面的申请，通过爱发电私信发给创作者。核对订单后，你会收到一份许可证。",
+            ));
+            if let Some(banner) = banner { page = page.child(banner); }
             match offline_request() {
                 Ok(request) => {
-                    page = page.child(theme::row(theme::space::ONE)
-                            .child(theme::section("激活申请").flex_grow(1.0))
-                            .child(theme::icon_button(icons::COPY, "复制申请", "offline-copy", active)))
-                        .child(theme::field("激活申请", "request-text").height(112)
-                            .prop("default-value", &request).prop("read-only", "true"))
-                        .child(gate(theme::filled_button("导入许可证", "offline-next"), active));
+                    let summary = match device_name {
+                        Some(name) => format!("{product_name} · {name}"),
+                        None => product_name.to_string(),
+                    };
+                    page = page
+                        .child(theme::card()
+                            .child(theme::card_header(icons::SEND, "激活申请",
+                                Some(theme::icon_button(icons::COPY, "复制申请", "offline-copy", active))))
+                            .child(theme::label(&summary))
+                            .child(theme::field("激活申请", "request-text").height(120)
+                                .prop("default-value", &request).prop("read-only", "true")))
+                        .child(theme::primary(theme::filled_button("复制申请", "offline-copy"), active))
+                        .child(theme::primary(theme::outlined_button("我已收到许可证，去导入", "offline-next"), active));
                 }
-                Err(error) => page = page.child(theme::label(&error)),
+                Err(error) => page = page.child(theme::banner(&error, theme::Tone::Error, None)),
             }
-        } else {
-            page = page.child(gate(theme::filled_button(if active { "连接中…" } else { "获取设备码" }, "offline-device"),
-                active || s.selected.is_none()));
+            return page;
         }
-        if !importing && ready.is_none() { page = page.child(gate(theme::link("已有许可证", "offline-next"), active)); }
-        // 离线流程同样要连手环：取设备码和导入许可证时都提示 iOS 的蓝牙冲突。
-        if ready.is_none() || importing { page = page.child(ios_hint()); }
+
+        page = page.child(theme::intro(
+            "生成离线申请",
+            "连不上 Kovela 时使用：先读取手环设备码生成申请，创作者签发许可证后再导入。",
+        ));
+        if let Some(banner) = banner { page = page.child(banner); }
+        page = page
+            .child(theme::card()
+                .child(theme::card_header(icons::HASH, "购买信息", None))
+                .child(theme::labeled("爱发电订单号", gate(theme::field("16～32 位数字", "order-input")
+                    .on(ui::Event::Blur, "order-input").prop("default-value", &s.order_no), active), None))
+                .child(theme::labeled("应用", products, None)))
+            .child(device_card(&s.devices, s.selected, &s.device_note, s.scanning, active))
+            .child(theme::primary(
+                theme::filled_button(if active { "正在读取设备码…" } else { "读取设备码并生成申请" }, "offline-device"),
+                active || s.selected.is_none(),
+            ))
+            .child(theme::centered(gate(theme::link("已经有许可证？直接导入", "offline-next"), active)))
+            .child(ios_hint(s.ios_hint_open));
         page
     });
-    ui::render(root, theme::shell().child(page).child(theme::footer(&[("爱发电", PURCHASE_EVENT), ("官群", COMMUNITY_EVENT)])));
+    ui::render(root, theme::shell().child(page).child(theme::footer(&[("爱发电", PURCHASE_EVENT), ("官方群", COMMUNITY_EVENT)])));
 }
 
 fn connected_name(addr: &str) -> Option<String> {
@@ -679,6 +779,7 @@ fn fail(message: impl Into<String>) {
     STATE.with(|state| {
         let mut s = state.borrow_mut();
         s.message = message.into();
+        s.tone = theme::Tone::Error;
         if let Some(p) = s.pending.as_mut() {
             p.phase = Phase::Retry;
         }
@@ -692,6 +793,7 @@ fn set_phase(id: &str, phase: Phase, message: &str) -> bool {
             if p.id == id {
                 p.phase = phase;
                 s.message = message.into();
+                s.tone = theme::Tone::Progress;
                 return true;
             }
         }
@@ -727,30 +829,7 @@ fn binding_note(offers: &[Offer], product_id: &str) -> String {
 }
 
 /// 激活过程的四段动作，和 `Phase` 一一对应。
-const ACTIVATION_STEPS: [&str; 4] = ["连接设备", "签发许可证", "写入设备", "提交回执"];
-
-/// 商品卡片：标题 + 绑定状态 chip + 确认按钮。
-///
-/// 只有订单里含多个应用时才需要这张卡片——单个商品在查询成功时就自动接管了。
-fn offer_card(offer: &Offer, index: usize) -> ui::Element {
-    theme::card()
-        .child(
-            theme::row(theme::space::TWO)
-                .child(theme::section(&offer.product_name))
-                .child(theme::chip(&binding_text(offer.bound_device_id.as_deref()))),
-        )
-        .child(theme::outlined_button("确认", &format!("offer:{index}")))
-}
-
-/// iOS 上小米运动健康会和 AstroBox 抢手环的蓝牙连接，连不上时多半是它占着。
-/// 文案与合成大西瓜自定义工具、口袋台球的 AstroBox 应用介绍一致。
-fn ios_hint() -> ui::Element {
-    theme::card()
-        .child(theme::section("iOS 连接提示"))
-        .child(theme::label(
-            "小米运动健康会和 AstroBox 抢占手环的蓝牙连接。请打开 iPhone「设置」，找到「小米运动健康」，关闭其中的「蓝牙」权限，然后在后台划掉小米运动健康，再回到 AstroBox 连接手环。",
-        ))
-}
+const ACTIVATION_STEPS: [&str; 4] = ["连接手环", "签发许可证", "写入手环", "同步激活结果"];
 
 /// 激活已经走到第几段（0 起算，等于段数表示全部走完）。
 fn activation_step(pending: Option<&Pending>) -> usize {
@@ -773,173 +852,135 @@ fn activation_step(pending: Option<&Pending>) -> usize {
     }
 }
 
+/// 在线激活只有三屏：选验证方式 →（多个应用时挑一个）→ 写入手环。
+/// 每屏只有一个主按钮；返回、离线激活、重新开始都在顶栏。
 fn render() {
-    let (
-        root,
-        message,
-        order_no,
-        offers,
-        verifying,
-        handoff,
-        devices,
-        selected,
-        pending,
-        device_note,
-        scanning,
-        service_status,
-        service_reason,
-        service_reason_visible,
-    ) = STATE.with(|state| {
-        let s = state.borrow();
-        (
-            s.root.clone(),
-            s.message.clone(),
-            s.order_no.clone(),
-            s.offers.clone(),
-            s.verifying,
-            s.handoff.clone(),
-            s.devices.clone(),
-            s.selected,
-            s.pending.clone(),
-            s.device_note.clone(),
-            s.scanning,
-            s.service_status,
-            s.service_reason.clone(),
-            s.service_reason_visible,
-        )
-    });
-    let Some(root) = root else { return };
+    let Some(root) = STATE.with(|state| state.borrow().root.clone()) else { return };
     if STATE.with(|state| state.borrow().offline.is_some()) {
         render_offline(&root);
         return;
     }
-    let phase = pending.as_ref().map(|item| item.phase);
-    let active = phase.is_some_and(|phase| !matches!(phase, Phase::AwaitingLicense | Phase::Retry | Phase::Complete));
-    let complete = phase == Some(Phase::Complete);
-    let ui_locked = verifying || active || busy();
-    let progress = match phase {
-        Some(Phase::Hello) => Some(35),
-        Some(Phase::AwaitingLicense | Phase::Issuing) => Some(55),
-        Some(Phase::Installing) | Some(Phase::Retry) => Some(75),
-        Some(Phase::Reporting) => Some(90),
-        Some(Phase::Complete) => Some(100),
-        None => None,
-    };
-    let heading = if complete {
-        "激活完成".to_string()
-    } else if let Some(item) = &handoff {
-        item.product_name.clone()
-    } else if !offers.is_empty() {
-        "选择要激活的应用".to_string()
-    } else if verifying {
-        "正在查询".to_string()
-    } else {
-        "输入订单号".to_string()
-    };
-    // 两步走：查到订单结果就进第二步（选设备 + 激活），商品由订单号带出来。
-    let step = if offers.is_empty() && handoff.is_none() && pending.is_none() {
-        1
-    } else {
-        2
-    };
-    let service_error = service_status == ServiceStatus::Unavailable;
-    let more: Vec<(&str, &str)> = vec![("重新输入订单", "cancel")];
-    let mut page = theme::page().child(theme::row(theme::space::TWO)
-        .child(theme::steps(step))
-        .child(theme::service_badge(service_status))
-        .child(theme::more_menu(&more, ui_locked)));
-    if service_error && service_reason_visible {
-        page = page.child(theme::service_reason(&service_reason, ui_locked));
-    }
-    page = page.child(theme::headline(&heading));
-    match step {
-        1 => {
-            page = page.child(if message.is_empty() {
-                theme::label("请输入爱发电订单号")
+    let working = busy() || STATE.with(|state| state.borrow().verifying);
+    let page = STATE.with(|state| {
+        let s = state.borrow();
+        let phase = s.pending.as_ref().map(|item| item.phase);
+        let complete = phase == Some(Phase::Complete);
+        let failed = phase == Some(Phase::Retry);
+        let active = phase.is_some_and(|phase| !matches!(phase, Phase::AwaitingLicense | Phase::Retry | Phase::Complete));
+        let ui_locked = working;
+        let choosing = s.offers.is_empty() && s.handoff.is_none() && s.pending.is_none();
+        let current = if complete { 3 } else if choosing { 1 } else { 2 };
+        let back = if choosing || complete { None } else { Some(("返回", "cancel", ui_locked)) };
+        let menu = theme::more_menu(&[("离线激活", "offline-activate"), ("重新开始", "cancel")], ui_locked);
+        let mut page = theme::page()
+            .child(theme::app_bar(back, "Kovela", vec![theme::service_badge(s.service_status), menu]))
+            .child(theme::stepper(&["验证购买", "写入手环"], current));
+        if s.service_status == ServiceStatus::Unavailable && s.service_reason_visible {
+            page = page.child(theme::service_reason(&s.service_reason, ui_locked));
+        }
+        let banner = message_banner(&s.message, s.tone, working);
+
+        // 第一屏：两种验证方式并排给出，账号一键激活是推荐路径。
+        if choosing {
+            page = page.child(theme::intro(
+                "激活你的手环应用",
+                "验证购买记录后，Kovela 会为这台手环签发许可证并直接写入。",
+            ));
+            if let Some(banner) = banner { page = page.child(banner); }
+            let account_busy = s.verifying && s.account_lookup;
+            let order_busy = s.verifying && !s.account_lookup;
+            return page
+                .child(theme::featured_card()
+                    .child(theme::card_header(icons::USER, "AstroBox 账号", Some(theme::accent_chip("推荐"))))
+                    .child(theme::label("读取 AstroBox 账号绑定的爱发电，自动找出你买过的应用，不用翻订单号。"))
+                    .child(theme::primary(
+                        theme::filled_button(if account_busy { "正在读取账号…" } else { "一键激活" }, "account"),
+                        ui_locked,
+                    )))
+                .child(theme::divider("或者"))
+                .child(theme::card()
+                    .child(theme::card_header(icons::HASH, "爱发电订单号", None))
+                    .child(gate(theme::field("16～32 位数字", "order-input").prop("default-value", &s.order_no), ui_locked))
+                    .child(theme::label("在爱发电「我的订单」里复制订单号，粘贴到这里。"))
+                    .child(theme::primary(
+                        theme::outlined_button(if order_busy { "查询中…" } else { "查询订单" }, "verify"),
+                        ui_locked,
+                    )));
+        }
+
+        // 订单或账号里有多个应用：整行可点，点哪个激活哪个。
+        let Some(handoff) = s.handoff.as_ref() else {
+            let by_order = s.offers.first().is_some_and(|offer| matches!(offer.route, Route::Order { .. }));
+            let source = if by_order {
+                format!("订单 {} 里有 {} 个应用，选择这次要激活的那个。", s.order_no, s.offers.len())
             } else {
-                theme::body(&message)
-            });
-            let verify_label = if verifying {
-                "查询中…"
-            } else {
-                "查询订单"
+                format!("这个账号买过 {} 个应用，选择这次要激活的那个。", s.offers.len())
             };
-            let verify = gate(theme::filled_button(verify_label, "verify"), ui_locked);
-            page = page
-                .child(gate(
-                    theme::field("爱发电订单号", "order-input").prop("default-value", &order_no),
-                    ui_locked,
-                ))
-                .child(verify)
-                .child(gate(
-                    theme::outlined_button("用 AstroBox 账号激活", "account"),
+            page = page.child(theme::intro("选择要激活的应用", &source));
+            if let Some(banner) = banner { page = page.child(banner); }
+            for (index, offer) in s.offers.iter().enumerate() {
+                page = page.child(theme::choice(
+                    icons::KEY,
+                    &offer.product_name,
+                    &binding_text(offer.bound_device_id.as_deref()),
+                    &format!("offer:{index}"),
                     ui_locked,
                 ));
+            }
+            return page;
+        };
+
+        if complete {
+            return success_screen(
+                page,
+                "激活完成",
+                &format!("{} 已经可以在手环上使用了", handoff.product_name),
+                &s.message,
+                "cancel",
+            );
         }
-        _ => {
-            if !message.is_empty() {
-                page = page.child(theme::body(&message));
-            }
-            match &handoff {
-                // 只有订单里含多个应用时才需要挑一个，单个商品查询成功就自动接管了。
-                None => {
-                    page = page.child(theme::label(&format!("订单 {order_no}")));
-                    for (index, offer) in offers.iter().enumerate() {
-                        page = page.child(gate(offer_card(offer, index), ui_locked));
-                    }
-                }
-                Some(item) => {
-                    page = page.child(
-                        theme::row(theme::space::TWO)
-                            .child(theme::section(&item.product_name))
-                            .child(theme::chip(&binding_note(&offers, &item.product_id))),
-                    );
-                    if pending.is_some() {
-                        // 激活进行中：进度条 + 四段动作逐段点亮。
-                        if let Some(value) = progress {
-                            page = page.child(theme::progress(value));
-                        }
-                        let reached = activation_step(pending.as_ref());
-                        for (index, label) in ACTIVATION_STEPS.iter().enumerate() {
-                            let state = match index.cmp(&reached) {
-                                std::cmp::Ordering::Less => theme::StepState::Done,
-                                std::cmp::Ordering::Equal => theme::StepState::Current,
-                                std::cmp::Ordering::Greater => theme::StepState::Upcoming,
-                            };
-                            page = page.child(theme::substep(label, state));
-                        }
-                    } else {
-                        page = page.child(device_control(&devices, selected, &device_note, scanning, ui_locked));
-                    }
-                    // 还没连上手环时（选设备、握手、或从握手重试）提示 iOS 的蓝牙冲突。
-                    if !complete && (pending.is_none() || activation_step(pending.as_ref()) == 0) {
-                        page = page.child(ios_hint());
-                    }
-                    if !complete {
-                        let action = if phase == Some(Phase::Retry) {
-                            "重试"
-                        } else if active {
-                            "激活中…"
-                        } else {
-                            "激活"
-                        };
-                        page = page.child(gate(
-                            theme::filled_button(action, "activate"),
-                            ui_locked || selected.is_none(),
-                        ));
-                    }
-                }
-            }
-            if complete {
-                page = page.child(theme::filled_button("完成", "cancel"));
-            }
+
+        // 写入手环：先选设备，点激活后同一张卡片换成进度时间线。
+        let supporting = if failed {
+            "这次没有完成。点重试会从失败的那一步继续，已完成的步骤不会重复。"
+        } else if s.pending.is_some() {
+            "请保持手环亮屏、应用打开，不要离开这个页面。"
+        } else {
+            "确认要写入的手环，然后点激活。手环上会自动打开对应的应用。"
+        };
+        page = page
+            .child(theme::intro(&handoff.product_name, supporting))
+            .child(theme::row(theme::space::TWO).child(theme::chip(&binding_note(&s.offers, &handoff.product_id))));
+        if let Some(banner) = banner { page = page.child(banner); }
+        let reached = activation_step(s.pending.as_ref());
+        if s.pending.is_some() {
+            let value = match phase {
+                Some(Phase::Hello) => 15,
+                Some(Phase::AwaitingLicense | Phase::Issuing) => 40,
+                Some(Phase::Installing) => 65,
+                Some(Phase::Reporting) => 90,
+                _ => (reached as u32 * 25).max(5),
+            };
+            page = page.child(theme::card()
+                .child(theme::card_header(icons::WATCH, "激活进度", None))
+                .child(theme::progress(value, failed))
+                .child(theme::timeline(&ACTIVATION_STEPS, reached, failed)));
+        } else {
+            page = page.child(device_card(&s.devices, s.selected, &s.device_note, s.scanning, ui_locked));
         }
-    }
+        let action = if failed { "重试" } else if active || s.activation_queued { "激活中…" } else { "激活到手环" };
+        page = page.child(theme::primary(theme::filled_button(action, "activate"), ui_locked || s.selected.is_none()));
+        // 还没连上手环时（选设备、握手、或从握手重试）提示 iOS 的蓝牙冲突。
+        if s.pending.is_none() || reached == 0 {
+            page = page.child(ios_hint(s.ios_hint_open));
+        }
+        page
+    });
     // 页脚与流程内容分开，不增加额外的容器边框。
     let shell = theme::shell().child(page).child(theme::footer(&[
         ("爱发电", PURCHASE_EVENT),
-        ("Kovela", WEBSITE_EVENT),
-        ("官群", COMMUNITY_EVENT),
+        ("Kovela 官网", WEBSITE_EVENT),
+        ("官方群", COMMUNITY_EVENT),
     ]));
     ui::render(&root, shell);
 }
@@ -1213,8 +1254,16 @@ async fn probe_service() {
 fn should_probe_service() -> bool {
     !STATE.with(|state| state.borrow().offline.is_some()) && !locked()
 }
+/// 显示一条错误。流程里绝大多数直接显示的消息都是失败原因。
 fn show(message: impl Into<String>) {
-    STATE.with(|state| state.borrow_mut().message = message.into());
+    notify(message, theme::Tone::Error);
+}
+fn notify(message: impl Into<String>, tone: theme::Tone) {
+    STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        s.message = message.into();
+        s.tone = tone;
+    });
     render();
 }
 
@@ -1227,6 +1276,7 @@ fn reset_order() {
         s.selected = None;
         s.verifying = false;
         s.activation_queued = false;
+        s.message.clear();
         if let Some(local) = s.offline.as_mut() { local.license_input.clear(); local.importing = false; }
     });
     render();
@@ -1239,13 +1289,13 @@ fn confirm_offer(index: usize) {
     let Some(offer) = offer else {
         return;
     };
+    // 应用名已经是这一屏的标题，只有「已绑定」这种会改变操作的结论才值得一条横幅。
     let note = match offer.bound_device_id.as_deref() {
         Some(id) => format!(
-            "已确认 {}，已绑定 {}，仅可在该设备上重新传输",
-            offer.product_name,
+            "这份购买已绑定设备 {}，只能重新写入那台手环",
             short_device_id(id)
         ),
-        None => format!("已确认 {}，请选择手环后激活", offer.product_name),
+        None => String::new(),
     };
     STATE.with(|state| {
         let mut s = state.borrow_mut();
@@ -1257,6 +1307,7 @@ fn confirm_offer(index: usize) {
             product_name: offer.product_name,
         });
         s.message = note;
+        s.tone = theme::Tone::Info;
     });
     render();
 }
@@ -1267,12 +1318,15 @@ fn queue_lookup() {
             let mut s = state.borrow_mut();
             s.order_no = order;
             s.verifying = true;
+            s.account_lookup = false;
             s.message = "正在查询订单…".into();
+            s.tone = theme::Tone::Progress;
         }),
         Err(error) => STATE.with(|state| {
             let mut s = state.borrow_mut();
             s.verifying = false;
             s.message = error;
+            s.tone = theme::Tone::Error;
         }),
     }
 }
@@ -1301,7 +1355,7 @@ async fn finish_lookup() {
                 offers.retain(|offer| offer.product_id != "com.komoridev.watermelon");
                 if offers.is_empty() {
                     STATE.with(|state| state.borrow_mut().verifying = false);
-                    show("合成大西瓜自定义图片已迁移，请使用「合成大西瓜自定义工具」插件并验证当前爱发电账号");
+                    notify("合成大西瓜自定义图片已迁移，请使用「合成大西瓜自定义工具」插件并验证当前爱发电账号", theme::Tone::Info);
                     return;
                 }
                 // 订单号本身就决定了商品：只有一个就直接接管，多于一个才让用户挑。
@@ -1312,11 +1366,8 @@ async fn finish_lookup() {
                     s.pending = None;
                     s.handoff = None;
                     s.offers = offers;
-                    s.message = if single {
-                        String::new()
-                    } else {
-                        "这个订单包含多个应用，请选择要激活的那个".into()
-                    };
+                    // 多个应用时由选择页的标题说明，不再重复一条横幅。
+                    s.message.clear();
                 });
                 if single {
                     confirm_offer(0);
@@ -1352,7 +1403,9 @@ fn queue_account_lookup() -> u32 {
         let mut s = state.borrow_mut();
         s.account_gen = s.account_gen.wrapping_add(1);
         s.verifying = true;
+        s.account_lookup = true;
         s.message = "正在读取 AstroBox 账号…（首次会请求授权）".into();
+        s.tone = theme::Tone::Progress;
         s.account_gen
     })
 }
@@ -1462,11 +1515,7 @@ fn finish_account_lookup(generation: u32, result: Result<Vec<Offer>, String>) {
                 s.pending = None;
                 s.handoff = None;
                 s.offers = offers;
-                s.message = if single {
-                    String::new()
-                } else {
-                    "这个爱发电账号有多个应用，请选择要激活的那个".into()
-                };
+                s.message.clear();
             });
             if single {
                 confirm_offer(0);
@@ -1669,6 +1718,7 @@ async fn report(pending: Pending) {
                     "激活未完成，请查看手环提示后重试"
                 }
                 .into();
+                s.tone = if success { theme::Tone::Success } else { theme::Tone::Error };
             });
             render();
         }
@@ -1688,6 +1738,7 @@ fn complete_offline(id: &str) {
         p.phase = Phase::Complete;
         p.reported = true;
         s.message = "离线激活成功，许可证已保存在手环".into();
+        s.tone = theme::Tone::Success;
     });
     render();
 }
@@ -1739,7 +1790,8 @@ async fn on_device_message(raw: &str) {
             s.handoff.clone()
         });
         if pending.offline {
-            set_phase(&pending.id, Phase::AwaitingLicense, "设备码已获取");
+            set_phase(&pending.id, Phase::AwaitingLicense, "已读取手环设备码，申请已生成");
+            STATE.with(|state| state.borrow_mut().tone = theme::Tone::Success);
             render();
             let has_license = STATE.with(|state| state.borrow().offline.as_ref().is_some_and(|local| local.importing && !local.license_input.trim().is_empty()));
             if has_license { import_offline_license().await; }
@@ -2037,6 +2089,15 @@ fn dispatch_ui(id: &str, event: ui::Event, payload: &str) -> UiFollow {
         };
         if let Some(url) = url {
             dialog::open_url(url);
+            return UiFollow::None;
+        }
+        // 说明展开与否只影响版面，激活进行中也能点。
+        if id == IOS_HINT_EVENT {
+            STATE.with(|state| {
+                let mut s = state.borrow_mut();
+                s.ios_hint_open = !s.ios_hint_open;
+            });
+            render();
             return UiFollow::None;
         }
     }
@@ -2893,6 +2954,52 @@ mod tests {
             assert!(p.issued.as_ref().unwrap().receipt_token.is_none());
             assert_eq!(s.offline.as_ref().unwrap().license_input, p.issued.as_ref().unwrap().license_token);
         });
+    }
+
+    #[test]
+    fn ios_hint_toggles_while_busy_and_never_starts_a_lookup() {
+        super::STATE.with(|state| *state.borrow_mut() = super::State {
+            order_no: "202609131234567890123456789".into(),
+            ..Default::default()
+        });
+        // 第一屏上未知的点击会被当成回车查询：说明开关必须在那之前拦下。
+        let follow = super::dispatch_ui(super::IOS_HINT_EVENT, super::ui::Event::Click, "");
+        assert!(matches!(follow, super::UiFollow::None));
+        super::STATE.with(|state| {
+            let s = state.borrow();
+            assert!(s.ios_hint_open && !s.verifying);
+        });
+        super::STATE.with(|state| state.borrow_mut().pending = Some(pending_at(super::Phase::Installing, None, false)));
+        super::dispatch_ui(super::IOS_HINT_EVENT, super::ui::Event::Click, "");
+        super::STATE.with(|state| {
+            let s = state.borrow();
+            assert!(!s.ios_hint_open);
+            assert!(s.pending.as_ref().unwrap().phase == super::Phase::Installing);
+        });
+    }
+
+    #[test]
+    fn going_back_clears_the_previous_screen_message() {
+        super::STATE.with(|state| *state.borrow_mut() = super::State::default());
+        super::fail("连接超时");
+        assert_eq!(super::STATE.with(|state| state.borrow().tone), super::theme::Tone::Error);
+        super::dispatch_ui("cancel", super::ui::Event::Click, "");
+        assert!(super::STATE.with(|state| state.borrow().message.is_empty()));
+    }
+
+    #[test]
+    fn device_labels_separate_history_devices() {
+        assert_eq!(super::device_label("AA", "Band 9"), ("Band 9".to_string(), true));
+        assert_eq!(super::device_label("AA", "Band 9 · 历史"), ("Band 9".to_string(), false));
+        assert_eq!(super::device_label("AA", "  "), ("AA".to_string(), true));
+    }
+
+    #[test]
+    fn progress_tone_only_spins_while_work_is_running() {
+        use super::theme::Tone;
+        assert_eq!(super::banner_tone(Tone::Progress, false), Tone::Info);
+        assert_eq!(super::banner_tone(Tone::Progress, true), Tone::Progress);
+        assert_eq!(super::banner_tone(Tone::Error, false), Tone::Error);
     }
 
     #[test]
