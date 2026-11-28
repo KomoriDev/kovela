@@ -9,6 +9,8 @@ pub(crate) const PRODUCTS: &[(&str, &str)] = &[
     // 斗地主按型号（普通版 / 联机版）出售：型号写在许可证载荷的 edition 字段里，
     // 由服务端签发、手环解读；离线导入只做路由检查，不关心型号。
     ("com.komoridev.landlord", "斗地主"),
+    // Minicraft 腕上版同样按型号（普通版 / 联机版）出售。
+    ("com.komoridev.minicraft", "Minicraft 腕上版"),
 ];
 
 pub(crate) fn product_name(product_id: &str) -> Option<&'static str> {

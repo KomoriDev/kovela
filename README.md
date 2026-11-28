@@ -41,6 +41,7 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三�
 | `../billiard` | 口袋台球，需激活 |
 | `../tank-turmoil` | 坦克动荡，需激活 |
 | `../landlord` | 斗地主，按型号出售：普通版、联机版，见[型号](#型号付费档位) |
+| `../minicraft` | Minicraft 腕上版，按型号出售：普通版（¥4）、联机版（¥8）、普通版升级联机版（¥4）；无免费体验，见[型号](#型号付费档位) |
 | `../projectile` | 抛，完全免费，不接入激活 |
 | `../kovela-watermelon` | 合成大西瓜换肤插件、皮肤资源、图片转换器，以及游戏用的免费通信模块 |
 
@@ -398,7 +399,7 @@ pnpm build:plugin
 共享激活代码只在 `packages/vela/src/` 修改，不要直接编辑各应用的 `src/activation/index.js`：
 
 ```bash
-pnpm prepare:vela   # 生成 ../billiard、../tank-turmoil、../angrybirds、../landlord 的激活代码
+pnpm prepare:vela   # 生成 ../billiard、../tank-turmoil、../angrybirds、../landlord、../minicraft 的激活代码
 pnpm build:vela     # 生成后依次构建这四个应用
 ```
 

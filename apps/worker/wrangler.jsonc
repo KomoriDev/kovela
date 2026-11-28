@@ -83,6 +83,27 @@
           },
         ],
       },
+      {
+        "productId": "com.komoridev.minicraft",
+        "productName": "Minicraft",
+        // TODO: 爱发电商品建好后填入商品链接和 planIds（见 ../minicraft/media/afdian.md）；
+        // planIds 为空时商品显示为暂不可购买，不影响其它商品的目录校验。
+        "purchaseUrl": "https://afdian.com/item/d3f7f2eceb3411f1938a5254001e7c00",
+        "planIds": ["d3f7f2eceb3411f1938a5254001e7c00"],
+        "skuIds": [],
+        // 普通版 ¥4、联机版 ¥8、普通版升级联机版 ¥4，同斗地主：按型号名称匹配。
+        "editions": [
+          { "id": "standard", "name": "普通版", "skuIds": [], "skuNames": ["普通版"] },
+          {
+            "id": "online",
+            "name": "联机版",
+            "skuIds": [],
+            "skuNames": ["联机版"],
+            "upgradeSkuIds": [],
+            "upgradeSkuNames": ["普通版升级联机版"],
+          },
+        ],
+      },
     ],
     "AFDIAN_USER_ID": "9c2257f6628d11edb5e652540025c377",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAEyF9L78iJGDnnH2",
