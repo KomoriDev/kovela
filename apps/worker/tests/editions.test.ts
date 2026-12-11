@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { parseConfigFileTextToJson } from "typescript";
 import { getPlatformProxy } from "wrangler";
 import { createWorker, type Env } from "../src/index";
 import type { AfdianOrder } from "@kovela/afdian";
@@ -235,6 +236,30 @@ test("型号按 SKU 名称或 sku_id 匹配，型号写进签名许可证，没�
     await db.prepare("SELECT edition FROM entitlements WHERE license_id=?").bind(plainIssued.licenseId).first("edition"),
     null,
   );
+});
+
+test("Minicraft 下线型号：原设备可重领同一许可证，新订单不需要选择型号", async (t) => {
+  const { env, ok, rejected, lookup, activateBody } = await fixture(t);
+  const path = fileURLToPath(new URL("../wrangler.jsonc", import.meta.url));
+  const { config } = parseConfigFileTextToJson(path, await readFile(path, "utf8"));
+  const id = "com.komoridev.minicraft", device = "1".repeat(64), second = "2".repeat(64);
+  const product = (config.vars.PRODUCTS as ProductConfig[]).find((p) => p.productId === id);
+  assert.ok(product);
+  const paid = order(buyer, [{ sku_id: "old-full", name: "联机版", count: 1 }], product.planIds[0]);
+  const activate = async (no: string, target: string) =>
+    ok("/api/activate", activateBody(await lookup(no, id), target, id));
+
+  env.PRODUCTS = [{ ...product, editions: landlord.editions }];
+  const before = await activate(paid, device);
+  assert.equal(verifyLicense(before.licenseToken, publicKey, id, device)?.edition, "online");
+
+  env.PRODUCTS = [product];
+  assert.equal((await activate(paid, device)).licenseToken, before.licenseToken);
+  await rejected("/api/activate", activateBody(await lookup(paid, id), second, id), 409, "DEVICE_BOUND");
+  const fresh = await activate(order(buyer, [], product.planIds[0]), second);
+  const license = verifyLicense(fresh.licenseToken, publicKey, id, second);
+  assert.equal(license?.licenseId, fresh.licenseId);
+  assert.equal(license?.edition, undefined);
 });
 
 test("升级订单要求设备先有普通版；已有更高型号时拒绝降级，同一授权重发照常", async (t) => {
