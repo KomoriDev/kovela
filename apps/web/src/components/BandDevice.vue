@@ -106,6 +106,8 @@ onBeforeUnmount(() => {
   --w: var(--band-w, 220px);
   position: relative;
   display: grid;
+  /* A four-shot pager must not widen the device on narrow screens. */
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   width: var(--w);
   margin: 0;
@@ -226,6 +228,7 @@ onBeforeUnmount(() => {
   position: relative;
   z-index: 2;
   display: flex;
+  max-width: 100%;
   gap: 8px;
   margin-top: 26px;
 }

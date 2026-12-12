@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import { heroShots } from "../data/games";
 import { gsap, prefersReducedMotion } from "../motion/gsap";
 import { lockScroll } from "../motion/smooth";
 import { openRevealGate } from "../stores/ui";
@@ -46,8 +47,8 @@ onMounted(async () => {
   const assets = Promise.race([
     Promise.all([
       document.fonts.ready,
-      preload("/games/angrybirds/screenshot2.png"),
-      preload("/games/watermelon/screenshot1.png"),
+      preload(heroShots.land[0].src),
+      preload(heroShots.port[0].src),
     ]),
     wait(2600),
   ]);

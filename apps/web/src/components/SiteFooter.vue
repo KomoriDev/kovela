@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { RouterLink } from "vue-router";
-import { AFDIAN_ORDERS_URL, astroboxUrl, games } from "../data/games";
+import { AFDIAN_ORDERS_URL, astroboxUrl, games, watchFaces } from "../data/games";
 import { vMagnetic } from "../motion/directives";
 import { gsap, MEDIA } from "../motion/gsap";
 import { scrollToTarget } from "../motion/smooth";
@@ -56,6 +56,17 @@ useGsap(root, () => {
             target="_blank"
             rel="noopener noreferrer"
             >{{ game.name }}<span aria-hidden="true">↗</span></a
+          >
+        </div>
+        <div>
+          <h2>表盘</h2>
+          <a
+            v-for="face in watchFaces"
+            :key="face.id"
+            :href="astroboxUrl(face.productId)"
+            target="_blank"
+            rel="noopener noreferrer"
+            >{{ face.name }}<span aria-hidden="true">↗</span></a
           >
         </div>
         <div>
@@ -121,7 +132,7 @@ useGsap(root, () => {
 }
 .footer-cols {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr) auto 1.25fr;
   gap: 24px;
 }
 .footer-cols div {
@@ -209,12 +220,12 @@ useGsap(root, () => {
   background: var(--fg);
   color: var(--paper);
 }
-@media (max-width: 860px) {
+@media (max-width: 1060px) {
   .footer-top {
     grid-template-columns: 1fr;
   }
 }
-@media (max-width: 520px) {
+@media (max-width: 640px) {
   .footer-cols {
     grid-template-columns: 1fr 1fr;
   }

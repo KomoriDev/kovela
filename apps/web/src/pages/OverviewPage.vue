@@ -4,7 +4,7 @@ import { RouterLink } from "vue-router";
 import BandDevice from "../components/BandDevice.vue";
 import HeroVisual from "../components/HeroVisual.vue";
 import MarqueeBand from "../components/MarqueeBand.vue";
-import { AFDIAN_ORDERS_URL, astroboxUrl, games } from "../data/games";
+import { AFDIAN_ORDERS_URL, astroboxUrl, catalog, catalogStats, ENTITLEMENT_ONLY, games, watchFaces } from "../data/games";
 import { vMagnetic, vSpotlight } from "../motion/directives";
 import { gsap, MEDIA, prefersReducedMotion } from "../motion/gsap";
 import { revealLines, revealOnScroll, tintOnScroll } from "../motion/reveal";
@@ -14,19 +14,13 @@ import { revealGate } from "../stores/ui";
 
 const root = ref<HTMLElement>();
 
-// Two shots per game keep the pinned gallery a comfortable length.
-const reel = games.flatMap((game) =>
-  game.shots.slice(0, 2).map((shot) => ({ game, shot })),
-);
-const stats = [
-  { value: String(games.length).padStart(2, "0"), label: "款手环游戏" },
-  { value: "01", label: "个订单号即可激活" },
-  { value: "00", label: "激活后的网络依赖" },
-];
+const marquee = catalog.map((item) => item.word);
+// The chapter has the full carousel; keep the pinned gallery to one shot per game.
+const reel = games.map((game) => ({ game, shot: game.shots[0] }));
 const steps = [
   {
     title: "在 AstroBox 安装",
-    text: "点击「在 AstroBox 获取」，在 AstroBox 中把游戏安装到手环。免费游戏到这一步就可以开玩了。",
+    text: "点击「在 AstroBox 获取」，把游戏装到手环或手表。免费游戏和试玩内容到这一步就可以开玩了。",
   },
   {
     title: "在爱发电支持",
@@ -34,7 +28,7 @@ const steps = [
   },
   {
     title: "激活，离线畅玩",
-    text: "在 AstroBox 的 Kovela 插件中用账号或订单号验证，许可证自动写入手环，之后不再需要网络。",
+    text: "在 AstroBox 的 Kovela 插件中用账号或订单号激活付费游戏，之后即可离线玩。合成大西瓜的自定义图片在换肤插件中单独验证。",
   },
 ];
 
@@ -72,20 +66,25 @@ useGsap(root, (context) => {
 
     gsap.utils.toArray<HTMLElement>(".chapter", el).forEach((chapter) => {
       const along = { trigger: chapter, start: "top bottom", end: "bottom top", scrub: true };
-      gsap.fromTo(
-        chapter.querySelector(".cover"),
-        { clipPath: "inset(16% 14% 16% 14% round 48px)" },
-        {
-          clipPath: "inset(0% 0% 0% 0% round 28px)",
-          ease: "none",
-          scrollTrigger: { trigger: chapter, start: "top 90%", end: "top 20%", scrub: true },
-        },
-      );
-      gsap.fromTo(
-        chapter.querySelector(".cover img"),
-        { scale: 1.32, yPercent: -7 },
-        { scale: 1.06, yPercent: 7, ease: "none", scrollTrigger: along },
-      );
+      const keepText = chapter.dataset.coverLayout === "text-left";
+      const entrance = { trigger: chapter, start: "top 90%", end: "top 20%", scrub: true };
+      if (keepText) {
+        // Scale the entire frame, never crop the lettering inside it.
+        gsap.from(chapter.querySelector(".cover"), {
+          scale: 0.94, ease: "none", scrollTrigger: entrance,
+        });
+      } else {
+        gsap.fromTo(
+          chapter.querySelector(".cover"),
+          { clipPath: "inset(16% 14% 16% 14% round 48px)" },
+          { clipPath: "inset(0% 0% 0% 0% round 28px)", ease: "none", scrollTrigger: entrance },
+        );
+        gsap.fromTo(
+          chapter.querySelector(".cover img"),
+          { scale: 1.32, yPercent: -7 },
+          { scale: 1.06, yPercent: 7, ease: "none", scrollTrigger: along },
+        );
+      }
       gsap.fromTo(
         chapter.querySelector(".chapter-word"),
         { xPercent: 12 },
@@ -175,18 +174,18 @@ useGsap(root, (context) => {
       <HeroVisual />
       <div class="hero-copy shell">
         <p class="eyebrow hero-fade">
-          <span class="eyebrow-dot" />小米 Vela 手环 · 小游戏
+          <span class="eyebrow-dot" />小米 Vela · 手环与手表
         </p>
         <h1 class="display hero-title">
           <span class="line"><span>方寸之间，</span></span>
           <span class="line"><span class="grad-text">自有天地。</span></span>
         </h1>
         <p class="lede hero-lede hero-fade">
-          为小米 Vela 手环精心打磨的小游戏。在 AstroBox 一键安装；付费内容在爱发电支持后激活，从此离线畅玩。
+          在手腕上建一间木屋，或是和朋友来局斗地主。放下游戏，表盘上的球球还会为你走满一万步庆祝。
         </p>
         <div class="hero-actions hero-fade">
           <a v-magnetic="0.2" class="btn btn-primary" href="#games" @click.prevent="explore">
-            探索游戏
+            游戏与表盘
             <span class="btn-icon" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
                 <path d="M12 5v14m0 0 6-6m-6 6-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
@@ -206,7 +205,7 @@ useGsap(root, (context) => {
       </div>
       <div class="hero-meta shell hero-fade">
         <dl class="stats">
-          <div v-for="stat in stats" :key="stat.label">
+          <div v-for="stat in catalogStats" :key="stat.label">
             <dt class="latin">{{ stat.value }}</dt>
             <dd>{{ stat.label }}</dd>
           </div>
@@ -215,67 +214,86 @@ useGsap(root, (context) => {
       </div>
     </section>
 
-    <MarqueeBand :items="['Angry Birds', 'Billiard', 'Pāo', 'Watermelon', 'Mi-Vela']" />
+    <MarqueeBand :items="marquee" />
 
     <!-- Games -->
     <section id="games" class="games-intro shell" data-tint="#f6f4ef">
       <div class="section-head">
         <div>
-          <p class="section-index" data-reveal><b>01</b><i />GAMES</p>
+          <p class="section-index" data-reveal><b>01</b><i />GAMES &amp; WATCH FACES</p>
           <h2 class="title" data-lines>
-            <span class="line"><span>四款游戏，</span></span>
-            <span class="line"><span>为手腕重新打磨。</span></span>
+            <span class="line"><span>{{ games.length }} 款腕上游戏，</span></span>
+            <span class="line"><span>{{ watchFaces.length }} 款互动表盘。</span></span>
           </h2>
         </div>
         <p class="lede games-lede" data-reveal>
-          从操作到画面，都按手环的方寸屏幕重新适配。抬起手腕，就是一局。
+          去河边钓鱼，还是和朋友开一桌？点选下方图标，查看截图和安装方式。
         </p>
       </div>
+      <nav class="game-index" aria-label="游戏与表盘目录" data-reveal>
+        <a
+          v-for="item in catalog"
+          :key="item.id"
+          :class="{ 'face-link': item.kind === 'watchface' }"
+          :href="`#chapter-${item.id}`"
+          :style="{ '--accent': item.accent }"
+        >
+          <img :src="item.logo" alt="" width="48" height="48" />
+          <strong>{{ item.name }}{{ item.kind === 'watchface' ? ' · 互动表盘' : '' }}</strong>
+          <span>{{ item.kind === 'game' ? item.pricing : item.tagline }}</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 5v14m0 0 6-6m-6 6-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </a>
+      </nav>
     </section>
 
     <article
-      v-for="(game, index) in games"
-      :key="game.id"
+      v-for="(item, index) in catalog"
+      :id="`chapter-${item.id}`"
+      :key="item.id"
       class="chapter"
       :class="{ 'is-flip': index % 2 === 1 }"
-      :data-tint="game.tint"
-      :style="{ '--accent': game.accent, '--accent-2': game.accent2 }"
-      :aria-labelledby="`game-${game.id}`"
+      :data-tint="item.tint"
+      :data-cover-layout="item.coverLayout"
+      :style="{ '--accent': item.accent, '--accent-2': item.accent2 }"
+      :aria-labelledby="`game-${item.id}`"
     >
-      <span class="chapter-word latin" aria-hidden="true">{{ game.word }}</span>
+      <span class="chapter-word latin" aria-hidden="true">{{ item.word }}</span>
       <div class="shell chapter-grid">
         <div class="chapter-media">
           <figure v-spotlight class="cover">
-            <img :src="game.cover" :alt="`${game.name} 封面`" width="1200" height="800" loading="lazy" />
+            <img :src="item.cover" :alt="`${item.name} 封面`" width="1200" height="800" loading="lazy" />
           </figure>
-          <div class="chapter-band" :data-frame="game.frame">
+          <div class="chapter-band" :data-frame="item.frame">
             <BandDevice
-              :shots="game.shots"
-              :frame="game.frame"
-              :label="game.name"
+              :shots="item.shots"
+              :frame="item.frame"
+              :label="item.name"
               controls
-              :style="{ '--band-glow': game.accent }"
+              :style="{ '--band-glow': item.accent }"
             />
           </div>
         </div>
         <div class="chapter-copy">
           <p class="section-index" data-reveal>
-            <b>{{ String(index + 1).padStart(2, "0") }}</b><i />{{ game.word }}
+            <b>{{ item.kind === 'watchface' ? '互动表盘' : String(index + 1).padStart(2, "0") }}</b><i />{{ item.word }}
           </p>
           <div class="chapter-title" data-reveal>
-            <img :src="game.logo" alt="" width="56" height="56" />
-            <h3 :id="`game-${game.id}`">{{ game.name }}</h3>
+            <img :src="item.logo" alt="" width="56" height="56" />
+            <h3 :id="`game-${item.id}`">{{ item.name }}</h3>
           </div>
-          <p class="chapter-tagline" data-reveal>{{ game.tagline }}</p>
-          <p class="lede" data-reveal>{{ game.description }}</p>
+          <p class="chapter-tagline" data-reveal>{{ item.tagline }}</p>
+          <p class="lede" data-reveal>{{ item.description }}</p>
           <ul class="facts" data-reveal>
-            <li v-for="fact in game.facts" :key="fact">{{ fact }}</li>
+            <li v-for="fact in item.facts" :key="fact">{{ fact }}</li>
           </ul>
+          <p v-if="item.kind === 'watchface'" class="compatibility" data-reveal>{{ item.compatibility }}</p>
           <div class="chapter-actions" data-reveal>
             <a
               v-magnetic="0.2"
               class="btn btn-primary"
-              :href="astroboxUrl(game.productId)"
+              :href="astroboxUrl(item.productId)"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -287,26 +305,26 @@ useGsap(root, (context) => {
               </span>
             </a>
             <a
-              v-if="game.purchase"
+              v-if="item.kind === 'game' && item.purchase"
               v-magnetic="0.2"
               class="btn no-icon"
-              :href="game.purchase.url"
+              :href="item.purchase.url"
               target="_blank"
               rel="noopener noreferrer"
             >
-              {{ game.purchase.label }}
+              {{ item.purchase.label }}
               <svg class="btn-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M7 17 17 7M9 7h8v8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </a>
           </div>
-          <p class="chapter-note" data-reveal>
-            {{
-              game.purchase
-                ? "AstroBox 免费安装 · 付费内容在爱发电支持后激活"
-                : "完全免费 · 在 AstroBox 一键安装到手环"
-            }}
-          </p>
+          <div class="chapter-note" data-reveal>
+            <span v-if="item.kind === 'watchface'">{{ item.credit }}</span>
+            <span v-else-if="ENTITLEMENT_ONLY.has(item.productId)">游戏免费 · 自定义图片在换肤插件内验证</span>
+            <span v-else-if="item.purchase">{{ item.pricing }} · 在爱发电支持后用 Kovela 激活</span>
+            <span v-else>完全免费 · 安装后即可开玩</span>
+            <a href="#games">返回目录 ↑</a>
+          </div>
         </div>
       </div>
     </article>
@@ -316,8 +334,8 @@ useGsap(root, (context) => {
       <div class="gallery-track">
         <div class="reel-intro">
           <p class="section-index"><b>02</b><i />ON THE WRIST</p>
-          <h2 id="gallery-title" class="title">实机画面</h2>
-          <p class="lede">真实手环截屏。横屏拉弓，竖屏合成，每一帧都跑在你的手腕上。</p>
+          <h2 id="gallery-title" class="title">游戏画面</h2>
+          <p class="lede">横屏看清一整手牌，竖屏留足反弹的空间。看看每款游戏在手环上怎么玩。</p>
           <span class="gallery-progress" aria-hidden="true"><i /></span>
         </div>
         <figure
@@ -502,14 +520,97 @@ useGsap(root, (context) => {
 /* ---------- games ---------- */
 
 .games-intro {
-  padding-top: clamp(110px, 14vw, 200px);
+  padding-top: clamp(92px, 9vw, 132px);
 }
 .games-lede {
-  max-width: 340px;
+  max-width: 360px;
+  text-wrap: balance;
+}
+.game-index {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(8px, 1.2vw, 18px);
+  margin-top: clamp(24px, 3vw, 42px);
+}
+.game-index a {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 4px 16px;
+  padding: clamp(14px, 1.6vw, 22px);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  color: var(--fg);
+  background: rgb(255 255 255 / 48%);
+  text-decoration: none;
+  transition: background 0.3s, border-color 0.3s;
+}
+.game-index a:is(:hover, :focus-visible) {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, white);
+}
+.game-index img {
+  grid-row: 1 / 3;
+  border-radius: 14px;
+}
+.game-index strong {
+  font-size: clamp(16px, 1.4vw, 20px);
+}
+.game-index span {
+  color: var(--fg-2);
+  font-size: 13px;
+}
+.game-index svg {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  color: var(--accent);
+}
+@media (max-width: 760px) {
+  .game-index a {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    padding: 14px 2px;
+    border-radius: 16px;
+  }
+  .game-index img {
+    margin-bottom: 4px;
+  }
+  .game-index strong {
+    font-size: clamp(13px, 3.7vw, 16px);
+  }
+  .game-index span {
+    font-size: 11px;
+  }
+  .game-index svg {
+    display: none;
+  }
+}
+
+.game-index .face-link {
+  grid-column: 1 / -1;
+  grid-template-columns: auto 1fr auto;
+  justify-items: start;
+  gap: 4px 14px;
+  padding: 14px clamp(12px, 1.6vw, 22px);
+  border-color: #dcd4f1;
+  background: linear-gradient(110deg, #e8e1fa, #f6f3ff);
+}
+.face-link img {
+  margin: 0;
+}
+.game-index .face-link svg {
+  display: block;
+}
+.compatibility {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.75;
 }
 
 .chapter {
   position: relative;
+  scroll-margin-top: 48px;
   padding-block: clamp(70px, 9vw, 140px);
   overflow: hidden;
 }
@@ -591,6 +692,14 @@ useGsap(root, (context) => {
 .chapter-band[data-frame="port"] :deep(.band) {
   --band-w: min(12vw, 170px);
 }
+.chapter[data-cover-layout="text-left"] .chapter-band {
+  left: auto;
+  right: -5%;
+  bottom: -10%;
+}
+.chapter[data-cover-layout="text-left"] .chapter-band :deep(.band) {
+  --band-w: min(11vw, 154px);
+}
 .chapter-copy {
   display: grid;
   justify-items: start;
@@ -669,10 +778,18 @@ useGsap(root, (context) => {
   transform: translate(2px, -2px);
 }
 .chapter-note {
-  margin: -6px 0 0;
-  color: var(--fg-3);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin-top: -6px;
+  color: var(--fg-2);
   font-size: 12.5px;
   letter-spacing: 0.02em;
+}
+.chapter-note a {
+  color: var(--fg);
+  text-underline-offset: 4px;
+  text-decoration-color: var(--line-2);
 }
 @media (max-width: 520px) {
   .chapter-actions {
@@ -923,6 +1040,23 @@ useGsap(root, (context) => {
     left: auto;
     bottom: -14%;
   }
+  .chapter[data-cover-layout="text-left"] .chapter-band {
+    right: -2%;
+  }
+  .chapter[data-cover-layout="text-left"] .chapter-band :deep(.band) {
+    --band-w: 23vw;
+  }
+  .reel-card[data-frame="land"] :deep(.band) {
+    --band-w: 78vw;
+  }
+  .reel-card[data-frame="port"] :deep(.band) {
+    --band-w: 38vw;
+  }
+  .steps {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 899px), (prefers-reduced-motion: reduce) {
   .gallery-track {
     width: auto;
     min-height: 0;
@@ -939,17 +1073,8 @@ useGsap(root, (context) => {
     flex: none;
     scroll-snap-align: center;
   }
-  .reel-card[data-frame="land"] :deep(.band) {
-    --band-w: 78vw;
-  }
-  .reel-card[data-frame="port"] :deep(.band) {
-    --band-w: 38vw;
-  }
   .gallery-progress {
     display: none;
-  }
-  .steps {
-    grid-template-columns: 1fr;
   }
 }
 </style>

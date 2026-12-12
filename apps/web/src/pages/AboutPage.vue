@@ -10,9 +10,9 @@ import { revealGate } from "../stores/ui";
 
 const root = ref<HTMLElement>();
 const statement =
-  "Kovela 是为小米 Vela 应用打造的授权服务。" +
-  "它核验你在爱发电的订单，为你的手环签发一份专属许可证——只属于这一块手环，" +
-  "保存之后，便不再依赖手机与网络。";
+  "Kovela 为小米 Vela 手环和手表提供小游戏、互动表盘、排行榜与授权服务。" +
+  "激活付费游戏时，Kovela 会核验爱发电订单，为这台设备签发专属许可证。" +
+  "保存后，单机游玩不再需要手机与网络。";
 
 const principles = [
   {

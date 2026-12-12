@@ -1,8 +1,8 @@
 # Kovela
 
-Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三部分组成：
+Kovela 是为小米 Vela 穿戴设备打造的小游戏、表盘与授权服务，由三部分组成：
 
-- **网站**：游戏展示页。每款游戏都能一键跳转 AstroBox 安装；付费内容跳转爱发电支持。
+- **网站**：游戏与表盘展示页。每款游戏都能一键跳转 AstroBox 安装；付费内容跳转爱发电支持。
 - **服务端**：Cloudflare Worker，负责核验爱发电订单、绑定设备、签发许可证、发送私信，以及 [kovela-rank 游戏排行榜](plugins/astrobox/rank-docs/api.md)。
 - **AstroBox 插件**：买家在插件里用 AstroBox 账号或订单号激活，许可证经蓝牙写入手环。保存成功后，手环离线可用。
 
@@ -43,7 +43,10 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三�
 | `../tank-turmoil` | 坦克动荡，需激活 |
 | `../landlord` | 斗地主，按型号出售：普通版、联机版，见[型号](#型号付费档位) |
 | `../minicraft` | Minicraft 腕上版，单一商品，含单机冒险和离线同图挑战；已签发的设备授权仍有效 |
+| `../breakout` | 打砖块，经典、弹射两种玩法，免费 |
+| `../tic-tac-toe` | 游击井字棋，推棋解谜，免费，包名 `com.komoridev.tictacgo` |
 | `../projectile` | 抛，完全免费，不接入激活 |
+| `../grok` | 表情球互动表盘，AstroBox 资源 ID `979887660254`，不走游戏授权 |
 | `../kovela-watermelon` | 合成大西瓜换肤插件、皮肤资源、图片转换器，以及游戏用的免费通信模块 |
 | `../watermelon` | 合成大西瓜游戏本体、单局最高分榜 |
 
@@ -118,7 +121,7 @@ pnpm dev                                 # 网站：http://127.0.0.1:5173
 
 | 路径 | 内容 |
 | --- | --- |
-| `/` 总览 | 首屏、四款游戏介绍、实机画面、三步上手 |
+| `/` 总览 | 首屏、游戏与表盘目录及介绍、游戏画面、三步上手 |
 | `/about` 关于 | Kovela 是什么、四条原则、激活的四个环节、常见问题 |
 | `/admin` | [管理员签发](#管理员签发)、[排行榜管理](#排行榜管理) |
 
@@ -136,22 +139,22 @@ Worker 以 SPA 模式托管 `apps/web/dist`（`not_found_handling: single-page-a
 
 ### 内容与素材
 
-游戏数据在 `src/data/games.ts`，常见问题在 `src/data/faq.ts`。
+游戏和表盘分别维护在 `src/data/games.ts` 的 `games` 与 `watchFaces` 中，分开统计。常见问题在 `src/data/faq.ts`。
 
-- **主按钮**：链接由 `astroboxUrl(productId)` 生成，格式为 `https://abox.run/open?source=resv2&id=<包名>&provider=OfficialV2`。
-- **次按钮**：游戏有 `purchase` 时出现，跳转爱发电；不填即视为完全免费，只显示 AstroBox 按钮。
-- **素材**：放在 `public/games/<id>/`。
+- **主按钮**：`astroboxUrl(productId)` 使用游戏包名或表盘的数字资源 ID 生成 AstroBox 链接。
+- **次按钮**：游戏有 `purchase` 时出现，跳转爱发电；未配置的游戏视为免费。表盘只显示 AstroBox 按钮，不推断定价。
+- **素材**：游戏放在 `public/games/<id>/`，表盘放在 `public/watchfaces/<id>/`。
 
 | 素材 | 规格 |
 | --- | --- |
-| `cover.png` | 1200×800 商店封面 |
+| `cover.webp` 或 `cover.png` | 1200×800 商店封面 |
 | `logo.png` | 方形图标 |
 | 截图 | 手环原始分辨率：竖屏 `frame: "port"` 用 212×520，横屏 `frame: "land"` 用 520×212 |
 
 新增一款游戏：
 
 1. 把素材放进 `public/games/<id>/`，在 `games.ts` 里加一项。
-2. 首屏统计会自动跟着游戏数量变，但「四款游戏」标题和滚动文字带要手动改（`pages/OverviewPage.vue`）。
+2. 首屏统计、游戏目录、滚动文字带、页脚和 AstroBox 内嵌页都读取同一份游戏数据。每款至少放一张截图，首张用于首屏轮播和画廊。另备 `public/astrobox/covers/<id>.webp`（720×480）和 `public/astrobox/logos/<id>.webp`（96×96），供内嵌页使用。
 3. 如果需要激活，另外按[新增付费商品](#新增付费商品)更新服务端和插件。网站不读取 Worker 的商品配置，两边要分别维护。
 
 站点图标由 `pnpm brand:build` 从 `assets/kovela.png` 生成：网站 Logo、favicon、apple-touch-icon 和插件图标。

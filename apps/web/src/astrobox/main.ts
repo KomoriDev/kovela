@@ -1,4 +1,4 @@
-import { games, type Game } from "../data/games";
+import { catalog, catalogStats, type CatalogItem } from "../data/games";
 import {
   embedded,
   enableHeightReports,
@@ -48,11 +48,6 @@ const ARROW = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-
 /* ---------- markup ---------- */
 
 function hero(): HTMLElement {
-  const stats: [string, string][] = [
-    [String(games.length).padStart(2, "0"), "款手环游戏"],
-    ["01", "个订单号激活"],
-    ["00", "激活后网络依赖"],
-  ];
   return h(
     "header",
     { class: "hero" },
@@ -61,7 +56,7 @@ function hero(): HTMLElement {
       { class: "brand reveal", style: "--d: 0" },
       h("img", { src: "/astrobox/mark.webp", alt: "", width: "36", height: "36" }),
       h("span", { class: "brand-name" }, "Kovela"),
-      h("span", { class: "brand-tag" }, h("i", { "aria-hidden": "true" }), "MI-VELA GAMES"),
+      h("span", { class: "brand-tag" }, h("i", { "aria-hidden": "true" }), "MI-VELA"),
     ),
     h(
       "h1",
@@ -72,12 +67,12 @@ function hero(): HTMLElement {
     h(
       "p",
       { class: "lede reveal", style: "--d: 3" },
-      "为小米 Vela 手环打磨的小游戏。轻点卡片，即可在 AstroBox 中安装。",
+      "为小米 Vela 手环和手表打磨的游戏与互动表盘。轻点卡片，在 AstroBox 中查看和安装。",
     ),
     h(
       "dl",
       { class: "stats reveal", style: "--d: 4" },
-      ...stats.map(([value, label]) => h("div", {}, h("dt", {}, value), h("dd", {}, label))),
+      ...catalogStats.map(({ value, label }) => h("div", {}, h("dt", {}, value), h("dd", {}, label))),
     ),
   );
 }
@@ -85,9 +80,9 @@ function hero(): HTMLElement {
 function tabs(): HTMLElement {
   return h(
     "div",
-    { class: "tabs reveal", style: "--d: 5", role: "tablist", "aria-label": "游戏" },
+    { class: "tabs reveal", style: "--d: 5", role: "tablist", "aria-label": "游戏与表盘" },
     h("span", { class: "tab-pill", "aria-hidden": "true" }, h("i")),
-    ...games.map((game, index) =>
+    ...catalog.map((item, index) =>
       h(
         "button",
         {
@@ -95,41 +90,40 @@ function tabs(): HTMLElement {
           class: "tab",
           role: "tab",
           "data-index": String(index),
-          "aria-controls": `card-${game.id}`,
+          "aria-controls": `card-${item.id}`,
           "aria-selected": index === 0 ? "true" : "false",
         },
-        game.name,
+        item.name,
       ),
     ),
   );
 }
 
-function card(game: Game, index: number): HTMLElement {
+function card(item: CatalogItem, index: number): HTMLElement {
   return h(
     "a",
     {
-      id: `card-${game.id}`,
+      id: `card-${item.id}`,
       class: "card",
-      href: resourceHref(game.productId),
+      href: resourceHref(item.productId),
       "data-index": String(index),
-      "data-name": game.name,
-      style: `--accent: ${game.accent}; --accent-2: ${game.accent2}`,
-      "aria-label": `在 AstroBox 中打开${game.name}`,
+      "data-name": item.name,
+      style: `--accent: ${item.accent}; --accent-2: ${item.accent2}`,
+      "aria-label": `在 AstroBox 中打开${item.name}`,
     },
     h(
       "div",
       { class: "art" },
-      // All four covers are small (16–61 KB) and a lazy image inside a sideways
-      // scroller in an iframe may never be fetched, so load them all eagerly.
+      // Lazy images in a sideways scroller inside an iframe may never be fetched.
       h("img", {
-        src: `/astrobox/covers/${game.id}.webp`,
+        src: `/astrobox/covers/${item.id}.webp`,
         alt: "",
         width: "720",
         height: "480",
         decoding: "async",
         fetchpriority: index === 0 ? "high" : undefined,
       }),
-      h("span", { class: "badge" }, game.pricing),
+      h("span", { class: "badge" }, item.kind === "watchface" ? "互动表盘" : item.pricing),
       h("span", { class: "shine", "aria-hidden": "true" }),
     ),
     h(
@@ -140,7 +134,7 @@ function card(game: Game, index: number): HTMLElement {
         { class: "logo-wrap" },
         h("img", {
           class: "logo",
-          src: `/astrobox/logos/${game.id}.webp`,
+          src: `/astrobox/logos/${item.id}.webp`,
           alt: "",
           width: "48",
           height: "48",
@@ -150,11 +144,11 @@ function card(game: Game, index: number): HTMLElement {
       h(
         "div",
         { class: "meta-text" },
-        h("h2", {}, game.name),
-        h("p", {}, game.tagline),
+        h("h2", {}, item.name),
+        h("p", {}, item.tagline),
       ),
     ),
-    h("ul", { class: "facts" }, ...game.facts.slice(0, 3).map((fact) => h("li", {}, fact))),
+    h("ul", { class: "facts" }, ...item.facts.slice(0, 3).map((fact) => h("li", {}, fact))),
     h("span", { class: "cta" }, "在 AstroBox 中打开", h("span", { class: "cta-icon" }, svg(ARROW))),
   );
 }
@@ -163,7 +157,7 @@ function footer(): HTMLElement {
   return h(
     "footer",
     { class: "foot reveal", style: "--d: 7" },
-    h("p", {}, "付费内容在爱发电支持后，经 AstroBox 的 Kovela 插件激活，之后离线可玩。"),
+    h("p", {}, "付费游戏在爱发电支持后，用 Kovela 插件激活即可离线玩。合成大西瓜的自定义图片在换肤插件中验证。"),
     h("p", { class: "foot-site" }, "kovela.komoridevs.icu"),
   );
 }
@@ -201,13 +195,18 @@ function mountCarousel(rail: HTMLElement, tabList: HTMLElement) {
     active = index;
     cards.forEach((el, i) => el.classList.toggle("is-active", i === index));
     tabButtons.forEach((el, i) => el.setAttribute("aria-selected", String(i === index)));
-    document.documentElement.style.setProperty("--accent", games[index].accent);
-    document.documentElement.style.setProperty("--accent-2", games[index].accent2);
+    document.documentElement.style.setProperty("--accent", catalog[index].accent);
+    document.documentElement.style.setProperty("--accent-2", catalog[index].accent2);
     movePill();
     restartProgress();
   }
 
+  // Several tabs can share the same final scroll position on wide screens.
+  // Keep the selected card active even when a neighbour is closer to the centre.
+  let followingSelection = false;
   function scrollToCard(index: number) {
+    followingSelection = true;
+    setActive(index);
     const target = cards[index];
     // Phones snap cards to the centre; wide boards snap them to the left gutter.
     const startAligned = getComputedStyle(target).scrollSnapAlign.includes("start");
@@ -252,6 +251,7 @@ function mountCarousel(rail: HTMLElement, tabList: HTMLElement) {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
+        if (followingSelection) return;
         const centre = rail.scrollLeft + rail.clientWidth / 2;
         let best = 0;
         let distance = Infinity;
@@ -268,8 +268,12 @@ function mountCarousel(rail: HTMLElement, tabList: HTMLElement) {
     { passive: true },
   );
 
-  for (const type of ["pointerdown", "wheel", "touchstart"] as const)
-    rail.addEventListener(type, pauseForUser, { passive: true });
+  function followGesture() {
+    followingSelection = false;
+    pauseForUser();
+  }
+  for (const type of ["pointerdown", "wheel", "touchstart", "keydown"] as const)
+    rail.addEventListener(type, followGesture, { passive: true });
 
   tabButtons.forEach((tab, index) =>
     tab.addEventListener("click", () => {
@@ -372,8 +376,8 @@ async function boot() {
   const root = document.getElementById("profile")!;
   const rail = h(
     "div",
-    { class: "rail reveal", style: "--d: 6", "aria-label": "游戏卡片" },
-    ...games.map(card),
+    { class: "rail reveal", style: "--d: 6", "aria-label": "游戏与表盘卡片" },
+    ...catalog.map(card),
   );
   const tabList = tabs();
   const toast = h("div", { class: "toast", role: "status", "aria-live": "polite" });

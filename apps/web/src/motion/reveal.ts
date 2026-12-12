@@ -8,6 +8,8 @@ export function revealOnScroll(scope: Element): void {
   ScrollTrigger.batch(items, {
     start: "top 90%",
     once: true,
+    // A directory jump can cross many chapters. Do not stagger them as one long sequence.
+    batchMax: 8,
     onEnter: (batch) =>
       gsap.to(batch, {
         y: 0,

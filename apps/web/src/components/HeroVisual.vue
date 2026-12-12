@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
 import BandDevice from "./BandDevice.vue";
-import { gameById } from "../data/games";
+import { heroShots } from "../data/games";
 import { finePointer, gsap, MEDIA, prefersReducedMotion } from "../motion/gsap";
 import { useGsap } from "../motion/useGsap";
 import { revealGate } from "../stores/ui";
 
-const birds = gameById("angrybirds");
-const melon = gameById("watermelon");
 const root = ref<HTMLElement>();
 const animated = !prefersReducedMotion();
 let detach = () => {};
@@ -116,9 +114,9 @@ onBeforeUnmount(() => detach());
         <div class="float float-a">
           <BandDevice
             class="band-land"
-            :shots="birds.shots"
+            :shots="heroShots.land"
             frame="land"
-            :label="birds.name"
+            label="横屏游戏"
             :interval="3800"
             :style="{ '--band-glow': 'rgba(255, 90, 60, 0.45)' }"
           />
@@ -126,9 +124,9 @@ onBeforeUnmount(() => detach());
         <div class="float float-b">
           <BandDevice
             class="band-port"
-            :shots="melon.shots"
+            :shots="heroShots.port"
             frame="port"
-            :label="melon.name"
+            label="竖屏游戏与表盘"
             :interval="4600"
             :style="{ '--band-glow': 'rgba(95, 211, 138, 0.5)' }"
           />
