@@ -196,7 +196,32 @@ pub(crate) fn label(text: &str) -> ui::Element {
 
 // ───────────────────────────── 顶栏与步骤 ─────────────────────────────
 
-/// 顶栏：可选的返回键、标题、右侧动作。
+/// 两个视图共用一行，按钮从相同的零基宽分配空间，不参与顶栏排版。
+pub(crate) fn navigation(ranking: bool, locked: bool) -> ui::Element {
+    let tab = |svg: &str, label: &str, event: &str, selected: bool| {
+        let (bg, fg) = if selected {
+            (color::SECONDARY_CONTAINER, color::ON_SECONDARY_CONTAINER)
+        } else {
+            (color::TRANSPARENT, color::ON_SURFACE_VARIANT)
+        };
+        let content = cluster(space::TWO)
+            .child(icon(svg, 18, fg))
+            .child(body(label).text_color(fg));
+        let segment = ui::Element::new(ui::ElementType::Button, None)
+            .width(0).min_width(0).flex_grow(1.0).height(TOOL_SIZE)
+            .padding(0).margin(0).flex().align_center().justify_center()
+            .radius(shape::MEDIUM).bg(bg).text_color(fg).transition(TRANSITION)
+            .prop("aria-label", label).prop("aria-pressed", if selected { "true" } else { "false" })
+            .child(content);
+        if selected { segment } else if locked { segment.disabled().opacity(0.5) }
+        else { segment.on(ui::Event::Click, event) }
+    };
+    row(space::ONE).padding(space::ONE).radius(shape::LARGE).bg(color::SURFACE_CONTAINER)
+        .child(tab(icons::KEY, "应用激活", "rank-back", !ranking))
+        .child(tab(icons::TROPHY, "排行榜", "rank-open", ranking))
+}
+
+/// 顶栏只放紧凑工具。整行按钮应放在标题下方。
 pub(crate) fn app_bar(back: Option<(&str, &str, bool)>, title: &str, actions: Vec<ui::Element>) -> ui::Element {
     let mut bar = row(space::ONE);
     if let Some((label, event, disabled)) = back {
@@ -285,15 +310,6 @@ fn icon_tile(svg: &str, background: &str, tint: &str) -> ui::Element {
         .radius(shape::MEDIUM)
         .bg(background)
         .child(icon(svg, 20, tint))
-}
-
-/// 两条路之间的「或」分隔线。
-pub(crate) fn divider(text: &str) -> ui::Element {
-    let line = || div().height(1).flex_grow(1.0).bg(color::OUTLINE_VARIANT);
-    row(space::THREE)
-        .child(line())
-        .child(label(text).flex_shrink(0.0))
-        .child(line())
 }
 
 // ───────────────────────────── 标签与横幅 ─────────────────────────────

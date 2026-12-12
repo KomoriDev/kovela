@@ -871,39 +871,35 @@ fn render() {
         let active = phase.is_some_and(|phase| !matches!(phase, Phase::AwaitingLicense | Phase::Retry | Phase::Complete));
         let ui_locked = working;
         let choosing = s.offers.is_empty() && s.handoff.is_none() && s.pending.is_none();
-        let current = if complete { 3 } else if choosing { 1 } else { 2 };
         let back = if choosing || complete { None } else { Some(("返回", "cancel", ui_locked)) };
-        let menu = theme::more_menu(&[("游戏排行榜", "rank-open"), ("离线激活", "offline-activate"), ("重新开始", "cancel")], ui_locked);
+        let menu = theme::more_menu(&[("离线激活", "offline-activate"), ("重新开始", "cancel")], ui_locked);
         let mut page = theme::page()
-            .child(theme::app_bar(back, "Kovela", vec![gate(theme::outlined_button("排行榜", "rank-open"), ui_locked), theme::service_badge(s.service_status), menu]))
-            .child(theme::stepper(&["验证购买", "写入手环"], current));
+            .child(theme::app_bar(back, "Kovela", vec![theme::service_badge(s.service_status), menu]))
+            .child(theme::navigation(false, ui_locked));
+        if !choosing && !complete {
+            page = page.child(theme::stepper(&["验证购买", "写入手环"], 2));
+        }
         if s.service_status == ServiceStatus::Unavailable && s.service_reason_visible {
             page = page.child(theme::service_reason(&s.service_reason, ui_locked));
         }
         let banner = message_banner(&s.message, s.tone, working);
 
-        // 第一屏：两种验证方式并排给出，账号一键激活是推荐路径。
+        // 首页优先展示账号激活，订单号作为备用入口。
         if choosing {
-            page = page.child(theme::intro(
-                "激活你的手环应用",
-                "验证购买记录后，Kovela 会为这台手环签发许可证并直接写入。",
-            ));
             if let Some(banner) = banner { page = page.child(banner); }
             let account_busy = s.verifying && s.account_lookup;
             let order_busy = s.verifying && !s.account_lookup;
             return page
                 .child(theme::featured_card()
                     .child(theme::card_header(icons::USER, "AstroBox 账号", Some(theme::accent_chip("推荐"))))
-                    .child(theme::label("读取 AstroBox 账号绑定的爱发电，自动找出你买过的应用，不用翻订单号。"))
+                    .child(theme::supporting("通过已绑定的爱发电账号查找已购应用。"))
                     .child(theme::primary(
                         theme::filled_button(if account_busy { "正在读取账号…" } else { "一键激活" }, "account"),
                         ui_locked,
                     )))
-                .child(theme::divider("或者"))
                 .child(theme::card()
                     .child(theme::card_header(icons::HASH, "爱发电订单号", None))
-                    .child(gate(theme::field("16～32 位数字", "order-input").prop("default-value", &s.order_no), ui_locked))
-                    .child(theme::label("在爱发电「我的订单」里复制订单号，粘贴到这里。"))
+                    .child(gate(theme::field("输入或粘贴 16～32 位订单号", "order-input").prop("default-value", &s.order_no), ui_locked))
                     .child(theme::primary(
                         theme::outlined_button(if order_busy { "查询中…" } else { "查询订单" }, "verify"),
                         ui_locked,

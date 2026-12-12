@@ -1,6 +1,7 @@
 //! 插件页面。宿主把插件页固定在深色容器里渲染，这里只做深色配色。
 
 use super::{State, Tone, format, game_name, ui};
+use crate::{icons, theme};
 
 mod color {
     pub const SURFACE: &str = "#211f26";
@@ -79,20 +80,25 @@ fn avatar(url: Option<&str>, name: &str, size: u32) -> ui::Element {
 }
 
 fn header(s: &State) -> ui::Element {
-    let account = match (&s.profile, s.settings.consent) {
-        (Some(profile), true) => row(8)
-            .child(avatar(s.settings.session.as_ref().and_then(|v| v.player.avatar.as_ref()).map(|a| a.url.as_str()), &profile.name, 28))
-            .child(text(&profile.name, 14, color::ON_SURFACE)),
-        (None, true) => row(8).child(text("正在读取账号…", 13, color::MUTED)),
-        (_, false) => row(8).child(text("未开启", 13, color::MUTED)),
-    };
-    column(10).width_full()
-        .child(crate::theme::app_bar(Some(("返回激活", "rank-back", false)), "游戏排行榜", vec![
-            button(if s.refreshing { "刷新中…" } else { "刷新" }, "refresh", false),
-        ]))
-        .child(row(8).width_full().child(account.flex_grow(1.0).min_width(0))
-            .child(button("官网分享", "help", false))
-            .child(button(if s.settings_open { "收起" } else { "设置" }, "settings-toggle", false)))
+    theme::app_bar(None, "Kovela", vec![
+        theme::icon_button(icons::REFRESH, "刷新排行榜", "refresh", s.refreshing || s.loading_board),
+        theme::icon_button(icons::SHARE, "前往官网分享", "help", false),
+        theme::icon_button(icons::SLIDERS, "排行榜设置", "settings-toggle", false),
+    ])
+}
+
+fn profile_row(s: &State) -> ui::Element {
+    let name = s.profile.as_ref().map(|v| v.name.as_str()).unwrap_or("读取账号中…");
+    let url = s.settings.session.as_ref().and_then(|v| v.player.avatar.as_ref()).map(|a| a.url.as_str());
+    let status = if s.settings.hidden { "已隐藏" } else if s.settings.is_local() { "本地模式" } else { "已开启" };
+    theme::row(10)
+        .child(avatar(url, name, 32))
+        .child(theme::body(name).flex_grow(1.0).min_width(0))
+        .child(theme::chip(status))
+}
+
+fn equal_button(label: &str, event: &str, selected: bool) -> ui::Element {
+    button(label, event, selected).width(0).min_width(0).flex_grow(1.0).padding(0).height(40)
 }
 
 fn banner(message: &str, tone: Tone) -> ui::Element {
@@ -108,14 +114,14 @@ fn consent_card(s: &State) -> ui::Element {
     let mut body = card()
         .child(text("公开你的昵称和成绩", 16, color::ON_SURFACE))
         .child(text(
-            "开启后会向排行榜服务发送 AstroBox 账号标识、昵称和成绩。官网和分享图会公开昵称、成绩及你选择的头像缩略图。可在设置中隐藏或删除，换机或卸载后可能无法管理原成绩。",
+            "开启后将上传 AstroBox 账号标识和成绩。官网和分享图会公开昵称、成绩及可选头像。可在设置中隐藏或删除；换机或卸载后可能无法管理原成绩。",
             13,
             color::MUTED,
         ));
     if let Some(game) = &s.consent_asked_by {
         body = body.child(text(&format!("「{}」正在等待上传成绩。", game_name(s, game)), 13, color::PRIMARY));
     }
-    body.child(row(8).child(button("昵称和头像", "consent-accept", true)).child(button("仅昵称", "consent-name", false)))
+    body.child(theme::row(8).child(equal_button("昵称和头像", "consent-accept", true)).child(equal_button("仅昵称", "consent-name", false)))
 }
 
 fn selectors(s: &State) -> Option<ui::Element> {
@@ -129,11 +135,7 @@ fn selectors(s: &State) -> Option<ui::Element> {
         return None;
     }
     let selected = s.selected_game.clone().unwrap_or_default();
-    let mut games = el(ui::ElementType::Select, None)
-        .prop("value", &selected)
-        .prop("aria-label", "游戏")
-        .width_full()
-        .on(ui::Event::Change, "game-select");
+    let mut games = theme::select("选择游戏", "game-select").prop("value", &selected);
     for id in &packages {
         games = games.child(el(ui::ElementType::Option, Some(&game_name(s, id))).prop("value", id));
     }
@@ -142,11 +144,8 @@ fn selectors(s: &State) -> Option<ui::Element> {
     let game = s.games.iter().find(|g| Some(&g.id) == s.selected_game.as_ref());
     if let Some(game) = game {
         if game.boards.len() > 1 {
-            let mut boards = el(ui::ElementType::Select, None)
-                .prop("value", s.selected_board.as_deref().unwrap_or(""))
-                .prop("aria-label", "榜单")
-                .width_full()
-                .on(ui::Event::Change, "board-select");
+            let mut boards = theme::select("选择榜单", "board-select")
+                .prop("value", s.selected_board.as_deref().unwrap_or(""));
             for board in &game.boards {
                 boards = boards.child(el(ui::ElementType::Option, Some(&board.name)).prop("value", &board.id));
             }
@@ -159,14 +158,14 @@ fn selectors(s: &State) -> Option<ui::Element> {
             .map(|b| b.periods.clone())
             .unwrap_or_default();
         if periods.len() > 1 {
-            let mut tabs = row(8);
+            let mut tabs = theme::row(8);
             for period in &periods {
                 let label = match period.as_str() {
                     "week" => "本周",
                     "day" => "今日",
                     _ => "总榜",
                 };
-                tabs = tabs.child(button(label, &format!("period:{period}"), *period == s.period));
+                tabs = tabs.child(equal_button(label, &format!("period:{period}"), *period == s.period));
             }
             block = block.child(tabs);
         }
@@ -181,7 +180,12 @@ fn rank_badge(rank: u64) -> ui::Element {
         3 => color::BRONZE,
         _ => color::MUTED,
     };
-    div().width(36).flex_shrink(0.0).child(text(&rank.to_string(), 16, tint))
+    let badge = div().width(28).height(28).flex_shrink(0.0).flex().align_center().justify_center().radius(14);
+    if rank <= 3 {
+        badge.bg(tint).child(text(&rank.to_string(), 14, color::SURFACE))
+    } else {
+        badge.child(text(&rank.to_string(), 14, tint))
+    }
 }
 
 fn board_card(s: &State) -> ui::Element {
@@ -200,12 +204,10 @@ fn board_card(s: &State) -> ui::Element {
         return body.child(text(hint, 13, color::MUTED));
     };
     let unit = board.board.unit.as_deref();
-    let title = format!("{} · 共 {} 人", board.board.name, board.total);
-    body = body.child(row(8).width_full().child(text(&title, 14, color::MUTED).flex_grow(1.0)).child(if s.loading_board {
-        text("更新中…", 12, color::MUTED)
-    } else {
-        div()
-    }));
+    let count = if s.loading_board { "更新中…".into() } else { format!("{} 人", board.total) };
+    body = body.child(theme::row(8)
+        .child(theme::section(&board.board.name).flex_grow(1.0).min_width(0))
+        .child(theme::label(&count).flex_shrink(0.0)));
     if let Some(me) = &board.me {
         let mine = format!("我的名次：第 {} 名 · {}", me.rank, format::score(&me.value, &board.board.format, unit));
         body = body.child(div().padding(10).radius(12).bg(color::ME).child(text(&mine, 14, color::ON_SURFACE)));
@@ -214,14 +216,14 @@ fn board_card(s: &State) -> ui::Element {
         return body.child(text("还没有人上榜", 13, color::MUTED));
     }
     for entry in &board.entries {
-        let url = entry.player.avatar.as_ref().map(|a| a.url.clone());
-        let line = row(10)
+        let url = entry.player.avatar.as_ref().map(|a| a.url.as_str());
+        let line = row(8)
             .width_full()
-            .padding(8)
+            .padding(6)
             .radius(12)
             .bg(if entry.me { color::ME } else { color::SURFACE })
             .child(rank_badge(entry.rank))
-            .child(avatar(url.as_deref(), &entry.player.name, 32))
+            .child(avatar(url, &entry.player.name, 28))
             .child(text(&entry.player.name, 14, color::ON_SURFACE).flex_grow(1.0).min_width(0))
             .child(text(&format::score(&entry.value, &board.board.format, unit), 14, color::ON_SURFACE).flex_shrink(0.0));
         body = body.child(line);
@@ -242,7 +244,7 @@ fn activity_card(s: &State) -> Option<ui::Element> {
 
 fn input(placeholder: &str, value: &str, event: &str) -> ui::Element {
     el(ui::ElementType::Input, None)
-        .width_full()
+        .width(0).min_width(0).height(40).flex_grow(1.0)
         .prop("placeholder", placeholder)
         .prop("default-value", value)
         .on(ui::Event::Input, event)
@@ -250,54 +252,56 @@ fn input(placeholder: &str, value: &str, event: &str) -> ui::Element {
 }
 
 fn settings_card(s: &State) -> ui::Element {
-    let mut body = card()
-        .child(text("服务地址", 14, color::ON_SURFACE))
-        .child(text("填 local 使用本地排行榜（只在这台手机上，适合开发调试）；正式服务填 https:// 开头的地址。", 12, color::MUTED))
-        .child(row(8).width_full().child(input("https://rank.example.com/v1 或 local", &s.server_input, "server-input").flex_grow(1.0)).child(button("保存", "server-save", true)))
-        .child(text("开发者模式", 14, color::ON_SURFACE))
-        .child(text("服务端还没登记的快应用，把包名填在这里也能收发消息。多个包名用逗号分隔。", 12, color::MUTED))
-        .child(row(8).width_full().child(input("com.example.game", &s.dev_input, "dev-input").flex_grow(1.0)).child(button("保存", "dev-save", true)))
-        .child(text("隐私", 14, color::ON_SURFACE));
-    let mut privacy = column(8).width_full();
+    let mut privacy = card().child(theme::section("账号与隐私"));
     if s.settings.consent {
-        let mut avatar_actions = row(8).child(button(if s.settings.share_avatar { "更新头像" } else { "公开头像" }, "avatar-update", false));
+        let mut avatar_actions = theme::row(8).child(equal_button(if s.settings.share_avatar { "更新头像" } else { "公开头像" }, "avatar-update", false));
         if s.settings.share_avatar || s.settings.session.as_ref().is_some_and(|v| v.player.avatar.is_some()) {
-            avatar_actions = avatar_actions.child(button("移除头像", "avatar-remove", false));
+            avatar_actions = avatar_actions.child(equal_button("移除头像", "avatar-remove", false));
         }
         privacy = privacy
+            .child(profile_row(s))
             .child(avatar_actions)
-            .child(button("停止上传", "consent-revoke", false))
-            .child(button(if s.settings.hidden { "在榜单上显示我" } else { "在榜单上隐藏我" }, "hide-toggle", false))
-            .child(button("删除我的数据", "delete-me", false));
+            .child(theme::row(8)
+                .child(equal_button(if s.settings.hidden { "恢复上榜" } else { "隐藏排名" }, "hide-toggle", false))
+                .child(equal_button("停止上传", "consent-revoke", false)))
+            .child(theme::link("删除我的数据", "delete-me").text_color(theme::color::ERROR));
     } else {
         privacy = privacy.child(text("尚未开启上传", 13, color::MUTED));
     }
-    body = body.child(privacy);
-    body
+    let mut content = column(16).width_full().child(privacy);
+    if let Some(activity) = activity_card(s) { content = content.child(activity); }
+    content.child(card()
+        .child(theme::section("开发者设置"))
+        .child(theme::label("服务地址 · local 仅保存在本机"))
+        .child(theme::row(8).child(input("https://… 或 local", &s.server_input, "server-input")).child(button("保存", "server-save", false)))
+        .child(theme::label("调试包名 · 多个包名用逗号分隔"))
+        .child(theme::row(8).child(input("com.example.game", &s.dev_input, "dev-input")).child(button("保存", "dev-save", false))))
 }
 
 fn footer(s: &State) -> ui::Element {
-    let server = if s.settings.is_local() { "本地模式".to_string() } else { s.settings.server.clone() };
     let devices = match s.devices.len() {
         0 => "没有已连接的设备".to_string(),
         1 => format!("已连接 {}", s.devices[0].1),
         n => format!("已连接 {n} 台设备"),
     };
-    row(8)
-        .width_full()
-        .child(text(&format!("{devices} · {server}"), 12, color::MUTED).flex_grow(1.0))
+    theme::centered(theme::label(&devices).min_width(0))
 }
 
 pub fn page(s: &State) -> ui::Element {
-    let mut page = column(14).padding(16).width_full().max_width(560).child(header(s));
+    let mut page = theme::page();
+    if s.settings_open {
+        page = page.child(theme::app_bar(Some(("返回排行榜", "settings-toggle", false)), "排行榜设置", vec![]));
+        if !s.message.is_empty() { page = page.child(banner(&s.message, s.tone)); }
+        return theme::shell().child(page.child(settings_card(s)));
+    }
+    page = page.child(header(s)).child(theme::navigation(true, false));
     if !s.message.is_empty() {
         page = page.child(banner(&s.message, s.tone));
     }
     if !s.settings.consent {
         page = page.child(consent_card(s));
-    }
-    if s.settings_open {
-        page = page.child(settings_card(s));
+    } else {
+        page = page.child(profile_row(s));
     }
     match selectors(s) {
         Some(selectors) => page = page.child(selectors).child(board_card(s)),
@@ -305,14 +309,10 @@ pub fn page(s: &State) -> ui::Element {
             let hint = if s.refreshing {
                 "正在读取游戏列表…"
             } else {
-                "还没有接入 KovelaRank 的游戏。开发者可以在「设置 → 开发者模式」里添加自己的快应用包名"
+                "暂无可用的游戏榜单"
             };
             page = page.child(card().child(text(hint, 13, color::MUTED)));
         }
     }
-    if let Some(activity) = activity_card(s) {
-        page = page.child(activity);
-    }
-    page = page.child(footer(s));
-    column(0).align_center().width_full().child(page)
+    theme::shell().child(page.child(footer(s)))
 }
