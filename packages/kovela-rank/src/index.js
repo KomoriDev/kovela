@@ -71,6 +71,7 @@ export function createKovelaRank(options) {
 
   let loading = null;
   let syncing = null;
+  let syncingBoard;
   let disposed = false;
   let queue = [];
   let best = {};
@@ -197,8 +198,9 @@ export function createKovelaRank(options) {
     return best[board];
   }
 
-  function pendingCount() {
-    return queue.length;
+  function pendingCount(board) {
+    if (board === undefined) return queue.length;
+    return queue.filter(function (item) { return item.board === board; }).length;
   }
 
   function getProgress() {
@@ -399,10 +401,7 @@ export function createKovelaRank(options) {
     return false;
   }
 
-  function batchMessage(progressPart, attempted, deviceModel) {
-    const fresh = queue.filter(function (item) {
-      return !attempted[item.cid];
-    });
+  function batchMessage(progressPart, fresh, deviceModel) {
     let count = Math.min(batchSize, fresh.length);
     for (;;) {
       const body = { scores: fresh.slice(0, count) };
@@ -414,7 +413,7 @@ export function createKovelaRank(options) {
     }
   }
 
-  function syncOnce(deviceModel) {
+  function syncOnce(deviceModel, board) {
     const report = {
       accepted: 0,
       duplicate: 0,
@@ -428,11 +427,14 @@ export function createKovelaRank(options) {
     let progressAllowed = true;
     // 这次 sync 已经发过的成绩：回了 retry 的不在同一次 sync 里重发。
     const attempted = {};
+    function untried(item) {
+      return (board === undefined || item.board === board) && !attempted[item.cid];
+    }
 
     function step() {
       const progressPart = progressAllowed ? progressSection(true) : null;
       progressAllowed = false;
-      const body = batchMessage(progressPart, attempted, deviceModel);
+      const body = batchMessage(progressPart, queue.filter(untried), deviceModel);
       if (round > 0 && body.scores.length === 0 && !progressPart) return finish();
       round += 1;
       return request("sync", body).then(function (reply) {
@@ -479,17 +481,14 @@ export function createKovelaRank(options) {
         if (progressPart && applyProgress(reply.progress, progressPart.data ? progressPart : null, report)) {
           progressAllowed = true;
         }
-        const untried = queue.some(function (item) {
-          return !attempted[item.cid];
-        });
-        if (!untried && !progressAllowed) return finish();
+        if (!progressAllowed && !queue.some(untried)) return finish();
         if (round >= MAX_SYNC_ROUNDS) return finish();
         return step();
       });
     }
 
     function finish() {
-      report.remaining = queue.length;
+      report.remaining = pendingCount(board);
       report.player = currentPlayer();
       return report;
     }
@@ -498,9 +497,17 @@ export function createKovelaRank(options) {
   }
 
   function sync(opts) {
+    const board = opts ? opts.board : undefined;
+    if (board !== undefined && (typeof board !== "string" || !BOARD.test(board))) {
+      return Promise.reject(rankError("BAD_ARGUMENT", "榜单 id 不合法"));
+    }
+    if (syncing && syncingBoard !== board) {
+      return Promise.reject(rankError("SYNC_BUSY", "另一个榜单正在同步"));
+    }
     if (!syncing) {
+      syncingBoard = board;
       syncing = ready()
-        .then(function () { return syncOnce(opts && opts.deviceModel); })
+        .then(function () { return syncOnce(opts && opts.deviceModel, board); })
         .then(
           function (report) {
             syncing = null;

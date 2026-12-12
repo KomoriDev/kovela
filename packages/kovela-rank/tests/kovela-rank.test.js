@@ -146,6 +146,27 @@ test("sync 上传成绩并按结果出队", async () => {
   assert.equal(message.type, "sync");
 });
 
+test("按榜同步只处理指定榜的批次、重试和剩余数，默认仍可同步全部", async () => {
+  const { rank, connection } = setup((message) => [{
+    ar: 1, id: message.id, type: "sync-result",
+    results: message.scores.map((s) => ({ cid: s.cid, status: s.value === 2 ? "retry" : "accepted" })),
+  }], { batchSize: 1 });
+  await rank.submit("classic", 10);
+  await rank.submit("volley", 2);
+  await rank.submit("volley", 9, { meta: { restoreBest: true } });
+  assert.equal(rank.pending("volley"), 2);
+  const upload = rank.sync({ board: "volley" });
+  await assert.rejects(rank.sync({ board: "classic" }), { code: "SYNC_BUSY" });
+  assert.equal((await upload).remaining, 1);
+  assert.deepEqual(connection.sent.map((m) => m.scores[0].board), ["volley", "volley"]);
+  assert.equal(rank.pending("classic"), 1);
+  assert.equal(rank.pending(), 2);
+  assert.equal((await rank.sync({ board: "classic" })).remaining, 0);
+  assert.equal(rank.pending("volley"), 1);
+  await rank.sync();
+  assert.equal(connection.sent.at(-1).scores[0].value, 2);
+});
+
 test("同时调用 sync 只发一次", async () => {
   const { rank, connection } = setup((message) => [
     { ar: 1, id: message.id, type: "sync-result", results: message.scores.map((s) => ({ cid: s.cid, status: "accepted" })) },
