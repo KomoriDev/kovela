@@ -3,7 +3,7 @@
 Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三部分组成：
 
 - **网站**：游戏展示页。每款游戏都能一键跳转 AstroBox 安装；付费内容跳转爱发电支持。
-- **服务端**：Cloudflare Worker，负责核验爱发电订单、绑定设备、签发许可证、发送私信。
+- **服务端**：Cloudflare Worker，负责核验爱发电订单、绑定设备、签发许可证、发送私信，以及 [kovela-rank 游戏排行榜](plugins/astrobox/rank-docs/api.md)。
 - **AstroBox 插件**：买家在插件里用 AstroBox 账号或订单号激活，许可证经蓝牙写入手环。保存成功后，手环离线可用。
 
 线上站点：<https://kovela.komoridevs.icu/> · 官方 QQ 群：<https://qm.qq.com/q/WRPKz0HsQQ>
@@ -29,7 +29,8 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三�
 | `packages/vela` | 手环激活状态机；只解读令牌，不校验签名 |
 | `packages/client` | Worker 接口的 TypeScript 客户端（目前只有 `/admin` 使用） |
 | `packages/protocol` | Worker、`packages/client` 与 `/admin` 共用的接口类型 |
-| `plugins/astrobox` | AstroBox 通用激活插件（Rust → WASI） |
+| `plugins/astrobox` | AstroBox Kovela 插件（激活、排行榜，Rust → WASI） |
+| `packages/kovela-rank` | 手环端排行榜库、离线队列和互联协议 |
 | `scripts` | 品牌图标、手环激活代码生成、密钥生成、离线签发 |
 | `assets/kovela.png` | 品牌图标源文件 |
 
@@ -44,6 +45,30 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏与授权服务，由三�
 | `../minicraft` | Minicraft 腕上版，单一商品，含单机冒险和离线同图挑战；已签发的设备授权仍有效 |
 | `../projectile` | 抛，完全免费，不接入激活 |
 | `../kovela-watermelon` | 合成大西瓜换肤插件、皮肤资源、图片转换器，以及游戏用的免费通信模块 |
+| `../watermelon` | 合成大西瓜游戏本体、单局最高分榜 |
+
+## kovela-rank 排行榜
+
+只需安装 Kovela 主插件。在 AstroBox 打开「Kovela → 排行榜」，选择「昵称和头像」或「仅昵称」。手环上完成一局后，在游戏的排行榜页点「同步成绩」，再点「刷新榜单」。手机不在时成绩留在本机。若刚使用独立换肤插件，请回到排行榜点刷新。旧的独立排行榜测试插件不再发布，切换前可在旧插件中删除测试成绩并停用；插件间不会自动迁移本地身份。
+
+官网 `/rank` 无需登录，支持按游戏、周期查看排名，下载前五名榜单或单人成绩的 PNG 分享图。头像仅在授权后上传 96×96 的 JPEG 缩略图，在排行榜设置里可更新或移除。
+
+| 游戏 | 计分 | 榜单 ID |
+| --- | --- | --- |
+| 口袋台球 | 单人斯诺克清台，1 至 147 分 | `snooker` |
+| 愤怒的小鸟 | 40 关总星数，1 至 120 星 | `stars` |
+| 合成大西瓜 | 单局最高分 | `classic` |
+
+三款均取个人最高值，手环看总榜，插件还能切周榜、日榜。排行榜只接收成绩，不上传三款游戏存档。昵称由插件提供，成绩来自手环，适合娱乐排行，不用于验证购买或发奖。重装插件、清空插件数据或更换手机可能无法管理旧成绩，卸载前可在插件设置里删除个人数据。
+
+```bash
+pnpm prepare:rank     # 生成三个相邻游戏仓库里的 SDK 和榜单页面
+pnpm build:plugin     # Rust + wasm32-wasip2；生成 plugins/astrobox/dist/kovela/Kovela.abp
+pnpm test             # 包含手环库、真实本地 D1 测试
+cargo test --manifest-path plugins/astrobox/Cargo.toml
+```
+
+复用现有 `kovela` Worker 和 D1 绑定 `DB`，无需额外 KV 或 R2。先应用 `0008_kovela_rank.sql` 和 `0009_rank_avatars.sql`，部署官网与 Worker，再发布主插件和三款游戏。详见[部署与接口](plugins/astrobox/rank-docs/api.md)和[互联协议](plugins/astrobox/rank-docs/protocol.md)。
 
 ## 本地开发
 
@@ -57,7 +82,7 @@ pnpm dev:worker                          # Worker：http://127.0.0.1:8787
 pnpm dev                                 # 网站：http://127.0.0.1:5173
 ```
 
-网站开发服务器把 `/api` 代理到 `8787`（可用 `KOVELA_WORKER_ORIGIN` 覆盖）。展示页不调用接口，不启动 Worker 也能开发；只有 `/admin` 和插件联调需要 Worker。
+网站开发服务器把 `/api` 代理到 `8787`（可用 `KOVELA_WORKER_ORIGIN` 覆盖）。`/admin`、`/rank` 和插件联调需要 Worker。
 
 `.dev.vars` 至少要填以下几项：
 
@@ -78,7 +103,7 @@ pnpm dev                                 # 网站：http://127.0.0.1:5173
 | `/about` 关于 | Kovela 是什么、四条原则、激活的四个环节、常见问题 |
 | `/admin` | 管理员签发，见[管理员签发](#管理员签发) |
 
-`main.ts` 按路径分流。`/admin` 单独加载，用浅色后台样式 `styles/admin.css`，也是唯一启动 Kovela 客户端、调用接口的页面。展示页是纯静态的：不请求 `/api`，订单查询直接跳转爱发电订单页 <https://afdian.com/dashboard/order>。
+`main.ts` 按路径分流。`/admin` 单独加载管理员客户端和 `styles/admin.css`，`/rank` 只访问匿名排行榜接口，订单查询直接跳转爱发电订单页 <https://afdian.com/dashboard/order>。
 
 Worker 以 SPA 模式托管 `apps/web/dist`（`not_found_handling: single-page-application`），所以直接访问 `/about` 也能打开。
 
@@ -172,7 +197,7 @@ pnpm --filter @kovela/worker deploy
 - 已完成的付费订单和零元兑换订单都可以激活，但必须匹配对应应用的爱发电方案或 SKU。
 - 同一订单里的每个应用只绑定第一台设备。同一设备可以重复激活、重新传输许可证；换设备会被拒绝。
 - 查询订单时得到的爱发电核验结论会记进 `sessions.verified_at`。签发（`/api/activate`）在 120 秒内直接复用这个结论，超时才重新核对付款状态，这样一次激活只需请求一次爱发电。
-- 插件只连接 `https://kovela.komoridevs.icu`。本地调试时，编译插件前设置 `KOVELA_ORIGIN=http://127.0.0.1:8787`。
+- 插件默认连接 `https://kovela.komoridevs.icu`，开启头像后也会从账号头像地址下载图片。本地调试时，编译插件前设置 `KOVELA_ORIGIN=http://127.0.0.1:8787`。
 
 ### 定时任务
 

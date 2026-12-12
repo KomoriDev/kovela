@@ -1,0 +1,21 @@
+{
+  "name": "@kovela/kovela-rank",
+  "version": "0.1.0",
+  "description": "小米 Vela 快应用排行榜客户端：本地记录成绩与进度，经 AstroBox 插件上传",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": "./src/index.js",
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
+  "keywords": [
+    "vela",
+    "quickapp",
+    "astrobox",
+    "leaderboard"
+  ],
+  "license": "MIT"
+}

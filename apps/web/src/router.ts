@@ -20,6 +20,12 @@ export const router = createRouter({
       meta: { label: "总览", caption: "Overview" },
     },
     {
+      path: "/rank",
+      name: "rank",
+      component: () => import("./pages/RankPage.vue"),
+      meta: { label: "排行榜", caption: "Rank" },
+    },
+    {
       path: "/blog",
       name: "blog",
       component: () => import("./pages/BlogPage.vue"),

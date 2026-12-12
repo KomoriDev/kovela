@@ -1,4 +1,6 @@
 import { Context } from "cordis";
+import { rankRequest, rankPrefix, pruneRank } from "./kovela-rank";
+import { HttpError, digest, randomToken } from "./http";
 import AfdianService, {
   AfdianError,
   verifyWebhookSignature,
@@ -58,28 +60,8 @@ interface Outbox {
   content: string;
   attempts: number;
 }
-class HttpError extends Error {
-  constructor(
-    public status: number,
-    public code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
 const encoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
-const digest = async (value: string) =>
-  Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", encoder.encode(value)),
-    ),
-    (x) => x.toString(16).padStart(2, "0"),
-  ).join("");
-const randomToken = () =>
-  Array.from(crypto.getRandomValues(new Uint8Array(32)), (x) =>
-    x.toString(16).padStart(2, "0"),
-  ).join("");
 const productIdPattern = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/;
 // 签发的会话只要还在这个窗口内，就直接沿用查询订单时核过的爱发电结论。
 // 用户的实际节奏是查询后几秒内点激活；把窗口放长只会让「签发」白等一次
@@ -1496,13 +1478,25 @@ export function createWorker(
           { status: 403, headers },
         );
       if (origin) headers.set("Access-Control-Allow-Origin", origin);
+      const ranking = url.pathname.startsWith(rankPrefix + "/");
       if (request.method === "OPTIONS") {
-        headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        headers.set("Access-Control-Allow-Methods", ranking
+          ? "GET, POST, PATCH, PUT, DELETE, OPTIONS" : "GET, POST, OPTIONS");
         headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
         return new Response(null, { status: 204, headers });
       }
       const ctx = new Context();
       try {
+        if (ranking) {
+          const method = request.method;
+          if (method !== "GET") {
+            const ip = await digest(request.headers.get("CF-Connecting-IP") ?? "local");
+            const session = url.pathname === rankPrefix + "/sessions";
+            await limit(env, (session ? "rank-session:" : "rank-write:") + ip, session ? 12 : 60, 60);
+          }
+          const body = ["POST", "PATCH", "PUT"].includes(method) ? await bodyOf(request) : {};
+          return await rankRequest(request, url, env.DB, headers, body);
+        }
         return Response.json(await dispatch(request, env, ctx), { headers });
       } catch (error) {
         const known = error instanceof HttpError;
@@ -1522,7 +1516,7 @@ export function createWorker(
               message:
                 known || error instanceof AfdianError
                   ? error.message
-                  : "验证服务暂时不可用，请稍后重试。",
+                  : ranking ? "排行榜暂时不可用，请稍后重试。" : "验证服务暂时不可用，请稍后重试。",
             },
           },
           { status, headers },
@@ -1532,6 +1526,10 @@ export function createWorker(
       }
     },
     async scheduled(event: ScheduledController, env: Env): Promise<void> {
+      if (event.cron === "*/15 * * * *") {
+        // 排行榜清理失败不能阻止爱发电补单。
+        await pruneRank(env.DB).catch(() => console.error("Kovela Rank receipt cleanup failed"));
+      }
       if (
         !env.AFDIAN_TOKEN ||
         !/^[a-f0-9]{32}$/i.test(env.AFDIAN_USER_ID ?? "")

@@ -21,6 +21,7 @@ mod icons;
 mod offline;
 mod identity;
 mod net;
+mod rank;
 
 /// 取许可证走哪条路：订单号查询得到的 handoff 凭证，或 AstroBox 账号里绑定的
 /// 爱发电账号。两条路只在「签发」那一次请求上分叉，写入设备与回执完全一样。
@@ -855,6 +856,7 @@ fn activation_step(pending: Option<&Pending>) -> usize {
 /// 在线激活只有三屏：选验证方式 →（多个应用时挑一个）→ 写入手环。
 /// 每屏只有一个主按钮；返回、离线激活、重新开始都在顶栏。
 fn render() {
+    if rank::visible() { return; }
     let Some(root) = STATE.with(|state| state.borrow().root.clone()) else { return };
     if STATE.with(|state| state.borrow().offline.is_some()) {
         render_offline(&root);
@@ -871,9 +873,9 @@ fn render() {
         let choosing = s.offers.is_empty() && s.handoff.is_none() && s.pending.is_none();
         let current = if complete { 3 } else if choosing { 1 } else { 2 };
         let back = if choosing || complete { None } else { Some(("返回", "cancel", ui_locked)) };
-        let menu = theme::more_menu(&[("离线激活", "offline-activate"), ("重新开始", "cancel")], ui_locked);
+        let menu = theme::more_menu(&[("游戏排行榜", "rank-open"), ("离线激活", "offline-activate"), ("重新开始", "cancel")], ui_locked);
         let mut page = theme::page()
-            .child(theme::app_bar(back, "Kovela", vec![theme::service_badge(s.service_status), menu]))
+            .child(theme::app_bar(back, "Kovela", vec![gate(theme::outlined_button("排行榜", "rank-open"), ui_locked), theme::service_badge(s.service_status), menu]))
             .child(theme::stepper(&["验证购买", "写入手环"], current));
         if s.service_status == ServiceStatus::Unavailable && s.service_reason_visible {
             page = page.child(theme::service_reason(&s.service_reason, ui_locked));
@@ -1914,10 +1916,17 @@ async fn on_device_message(raw: &str) {
 
 async fn dispatch_event(kind: EventType, payload: String) {
     match kind {
-        EventType::InterconnectMessage => on_device_message(&payload).await,
+        EventType::InterconnectMessage => {
+            if !rank::on_watch_message(&payload).await {
+                on_device_message(&payload).await;
+            }
+        }
+        EventType::DeviceAction => rank::device_changed(),
         EventType::Timer => {
             let body = timer_body(&payload);
-            if body == LOOKUP_PAYLOAD {
+            if let Some(action) = body.strip_prefix("rank:") {
+                rank::on_timer(action).await;
+            } else if body == LOOKUP_PAYLOAD {
                 // 查询结果决定下一步：商品由订单号带出来，顺手把设备列表也
                 // 读出来，下一步就能直接点激活。
                 finish_lookup().await;
@@ -2200,6 +2209,11 @@ fn dispatch_ui(id: &str, event: ui::Event, payload: &str) -> UiFollow {
     UiFollow::None
 }
 async fn bind_root(id: String) {
+    if rank::visible() {
+        STATE.with(|state| state.borrow_mut().root = Some(id.clone()));
+        rank::open(id);
+        return;
+    }
     let first_render = STATE.with(|state| {
         let mut s = state.borrow_mut();
         s.root = Some(id);
@@ -2213,8 +2227,7 @@ async fn bind_root(id: String) {
     }
 }
 impl lifecycle::Guest for Kovela {
-    // 设备列表只在用户动作后读取，加载时不做任何宿主调用。
-    async fn on_load() {}
+    async fn on_load() { rank::init(); }
 }
 impl event::Guest for Kovela {
     async fn on_event(kind: EventType, payload: String) -> String {
@@ -2222,6 +2235,23 @@ impl event::Guest for Kovela {
         String::new()
     }
     async fn on_ui_event(id: String, event: ui::Event, payload: String) -> String {
+        if rank::visible() {
+            if id == "rank-back" && matches!(event, ui::Event::Click) {
+                rank::close();
+                render();
+            } else {
+                rank::on_ui(&id, event, &payload).await;
+            }
+            return String::new();
+        }
+        if id == "rank-open" && matches!(event, ui::Event::Click) {
+            if !busy() && !STATE.with(|state| state.borrow().verifying) {
+                if let Some(root) = STATE.with(|state| state.borrow().root.clone()) {
+                    rank::open(root);
+                }
+            }
+            return String::new();
+        }
         match dispatch_ui(&id, event, &payload) {
             UiFollow::Lookup => host_timeout(1, LOOKUP_PAYLOAD).await,
             UiFollow::Account => {

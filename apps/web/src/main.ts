@@ -7,7 +7,7 @@ let app: ReturnType<typeof createApp>;
 let teardown = () => {};
 
 if (isAdmin) {
-  // Only the admin console talks to the Kovela service; the public site is static.
+  // The public leaderboard uses anonymous HTTP requests, not the admin client.
   const [{ Context }, { default: KovelaClient }, { contextKey }, { default: Admin }] =
     await Promise.all([
       import("cordis"),

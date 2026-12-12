@@ -8,6 +8,7 @@ import { AFDIAN_ORDERS_URL } from "../data/games";
 
 const links = [
   { to: "/", label: "总览", caption: "Overview" },
+  { to: "/rank", label: "排行榜", caption: "Rank" },
   { to: "/blog", label: "博客", caption: "Blog" },
   { to: "/about", label: "关于", caption: "About" },
 ];
@@ -292,6 +293,11 @@ onBeforeUnmount(() => window.removeEventListener("resize", onResize));
   transform: translate(2px, -2px);
 }
 
+@media (max-width: 920px) {
+  .nav-link small {
+    display: none;
+  }
+}
 @media (max-width: 720px) {
   .site-header {
     padding: 10px 12px;
@@ -301,7 +307,6 @@ onBeforeUnmount(() => window.removeEventListener("resize", onResize));
     padding: 0 6px;
   }
   .brand span,
-  .nav-link small,
   .order-text,
   .order-out {
     display: none;
@@ -310,7 +315,8 @@ onBeforeUnmount(() => window.removeEventListener("resize", onResize));
     padding: 0;
   }
   .nav-link {
-    padding: 8px 18px;
+    padding: 9px clamp(7px, 2.6vw, 18px);
+    font-size: 14px;
   }
   .order-button {
     width: 44px;
@@ -318,5 +324,9 @@ onBeforeUnmount(() => window.removeEventListener("resize", onResize));
     padding: 0;
     justify-content: center;
   }
+}
+@media (max-width: 360px) {
+  .site-header { padding-inline: 6px; }
+  .nav-link { font-size: 13px; padding-inline: 6px; }
 }
 </style>

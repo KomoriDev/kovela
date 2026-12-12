@@ -1,8 +1,8 @@
 {
   "name": "Kovela",
   "icon": "icon.png",
-  "version": "1.9.6",
-  "description": "验证购买并为 mi-vela 应用安全激活",
+  "version": "1.10.0",
+  "description": "激活手环应用，上传游戏成绩并查看 Kovela 排行榜",
   "author": "Komorebi",
   "website": "https://kovela.komoridevs.icu",
   "entry": "kovela_astrobox.wasm",
