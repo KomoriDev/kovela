@@ -183,12 +183,13 @@ onBeforeUnmount(() => {
           >
             <img :src="item.logo" alt="" width="48" height="48" />
             <span
-              >{{ item.name }}<small>{{ item.board.name }}</small></span
+              >{{ item.name }}<small :class="{ multiple: item.multiple }">{{ item.board.name }}</small></span
             >
             <ChevronRight :size="18" />
           </button>
         </div>
         <a
+          v-if="game.cover"
           class="game-link"
           :href="astroboxUrl(game.productId)"
           target="_blank"
@@ -423,7 +424,12 @@ aside {
   display: grid;
   gap: 6px;
 }
+.game-picker span, .toolbar h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .game-picker button {
+  min-width: 0;
   padding: 16px;
   border-radius: 20px;
   justify-content: flex-start;
@@ -748,7 +754,7 @@ nav .icon,
     width: 42px;
     height: 42px;
   }
-  .game-picker small,
+  .game-picker small:not(.multiple),
   .date {
     display: none;
   }

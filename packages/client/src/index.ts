@@ -6,6 +6,7 @@ import type {
   OfflineRequest,
   OfflineLicense,
   PublicConfig,
+  RankGameConfig,
   VerifiedOrder,
   VerifyOrderRequest,
   ActivationStatus,
@@ -60,6 +61,12 @@ export default class KovelaClient extends Service {
   }
   authorizeAdmin(key: string, signal?: AbortSignal): Promise<{ authenticated: true }> {
     return this.request("/api/admin/session", {}, signal, key);
+  }
+  rankGames(key: string, signal?: AbortSignal): Promise<{ games: RankGameConfig[] }> {
+    return this.request("/api/admin/rank/games", {}, signal, key);
+  }
+  saveRankGame(game: RankGameConfig, key: string, signal?: AbortSignal): Promise<RankGameConfig> {
+    return this.request("/api/admin/rank/games/save", game, signal, key);
   }
   issueOfflineLicense(input: OfflineRequest, key: string, signal?: AbortSignal): Promise<OfflineLicense> {
     return this.request("/api/admin/licenses", input, signal, key);

@@ -11,7 +11,11 @@ export interface Board {
   unit: string;
   periods: Period[];
 }
-export type RankedGame = Game & { board: Board };
+export type RankedGame = Pick<Game, "id" | "productId" | "name" | "logo" | "tint"> & {
+  cover?: string;
+  board: Board;
+  multiple: boolean;
+};
 export interface Entry {
   rank: number;
   player: {
@@ -64,14 +68,22 @@ async function read<T>(path: string, signal: AbortSignal): Promise<T> {
 }
 
 export async function rankingGames(signal: AbortSignal): Promise<RankedGame[]> {
-  const catalog = await read<{ games: { id: string; boards: Board[] }[] }>(
+  const catalog = await read<{ games: { id: string; name: string; boards: Board[] }[] }>(
     "/games",
     signal,
   );
-  return catalog.games.flatMap(({ id, boards }) => {
-    const game = games.find((item) => item.productId === id);
-    const board = boards[0];
-    return game && board ? [{ ...game, board }] : [];
+  return catalog.games.flatMap(({ id, name, boards }) => {
+    const art = games.find((item) => item.productId === id);
+    return boards.map((board) => ({
+      id: `${id}-${board.id}`,
+      productId: id,
+      name,
+      board,
+      multiple: boards.length > 1,
+      logo: art?.logo ?? "/brand/kovela-mark.png",
+      tint: art?.tint ?? "#e7f4ed",
+      cover: art?.cover,
+    }));
   });
 }
 

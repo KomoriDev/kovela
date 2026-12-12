@@ -3,6 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { OfflineLicense, OfflineRequest, PublicConfig } from "@kovela/protocol";
 import { KovelaError } from "@kovela/client";
 import { useContext } from "./context";
+import RankAdmin from "./components/RankAdmin.vue";
+
+const panel = ref<"licenses" | "rank">("licenses");
 
 const client = useContext().kovela;
 const config = ref<PublicConfig>();
@@ -185,7 +188,7 @@ function download() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 onMounted(() => {
-  document.title = "Kovela | 管理员签发";
+  document.title = "Kovela | 管理后台";
 });
 onBeforeUnmount(() => request.abort());
 </script>
@@ -200,7 +203,11 @@ onBeforeUnmount(() => request.abort());
       <a v-else href="/">返回</a>
     </header>
     <main>
-      <h1>许可证签发</h1>
+      <h1>管理后台</h1>
+      <nav v-if="authenticatedKey" class="row" aria-label="管理功能" style="margin-bottom: 20px">
+        <button :aria-pressed="panel === 'licenses'" :class="{ primary: panel === 'licenses' }" @click="panel = 'licenses'">许可证签发</button>
+        <button :aria-pressed="panel === 'rank'" :class="{ primary: panel === 'rank' }" :disabled="issuing" @click="panel = 'rank'">排行榜管理</button>
+      </nav>
       <p v-if="error" class="alert" role="alert">{{ error }}</p>
       <form v-if="!authenticatedKey" class="gate" @submit.prevent="login">
         <div class="key">
@@ -229,7 +236,10 @@ onBeforeUnmount(() => request.abort());
           {{ authenticating ? "验证中" : "验证密钥" }}
         </button>
       </form>
-      <div v-else class="admin-grid">
+      <KeepAlive v-else>
+        <RankAdmin v-if="panel === 'rank'" :admin-key="authenticatedKey" @unauthorized="logout" />
+      </KeepAlive>
+      <div v-if="authenticatedKey && panel === 'licenses'" class="admin-grid">
         <section class="split" aria-label="签发申请">
           <div class="row">
             <h2>激活申请</h2>

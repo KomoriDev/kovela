@@ -34,6 +34,24 @@ export interface PublicProduct {
   available: boolean;
 }
 
+export interface RankBoardConfig {
+  id: string;
+  name: string;
+  unit: string;
+  min: number;
+  max: number;
+  enabled: boolean;
+}
+
+export interface RankGameConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  boards: RankBoardConfig[];
+  /** 0 creates a new package. Updates must match the last published revision. */
+  revision: number;
+}
+
 export interface PublicConfig {
   products: PublicProduct[];
   verificationEnabled: boolean;

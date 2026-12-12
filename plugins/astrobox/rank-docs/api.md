@@ -4,7 +4,7 @@
 
 ## 上线与联调
 
-从仓库根目录运行 `pnpm --filter @kovela/worker db:local` 后用 `pnpm dev:worker` 联调。插件设置里的 `local` 是手机本地模式，不是本地 Worker。生产环境按主仓库部署流程先迁移 D1，再部署 Worker。用 `GET /games` 确认返回三个游戏后，再在 AstroBox 开启上传。每台设备都需要实际验证一次从激活或换肤切回榜单的互联注册。
+从仓库根目录运行 `pnpm --filter @kovela/worker db:local` 后用 `pnpm dev:worker` 联调。插件设置里的 `local` 是手机本地模式，不是本地 Worker。生产环境按主仓库部署流程先迁移 D1，再部署 Worker。首次迁移至 `0013_rank_games.sql` 会初始化原三款游戏；用 `GET /games` 确认启用的榜单后，再在 AstroBox 开启上传。每台设备都需要实际验证一次从激活或换肤切回榜单的互联注册。
 
 ## 接口
 
@@ -20,6 +20,17 @@
 | `GET /players/me`、`PATCH /players/me` | 查询自己或传 `{hidden:true/false}` 隐藏、恢复榜单展示。隐藏时仍保存成绩。 |
 | `DELETE /players/me` | 删除玩家、成绩、回执、进度，会话失效。成功返回 204。 |
 | `GET /games/{game}/progress/me`、`PUT /games/{game}/progress/me` | 可选进度，读取 `{rev,data,updatedAt}`，首次版本 0。写入 `{baseRev,data,updatedAt}`，对象上限 2 KiB，冲突返回 409 和当前版本。首批三个游戏未启用。 |
+
+## 管理游戏目录
+
+`/admin` 的「排行榜管理」通过以下站点根路径访问，使用 `Authorization: Bearer <ADMIN_KEY>`，不能使用玩家会话。目录保存在 D1 的 `rank_games`，每个游戏一行。插件刷新时重新获取目录并注册互联，官网按目录展示每个启用的榜单。
+
+- `POST /api/admin/rank/games`：发送 `{}`，返回 `{games:[...]}`，含停用配置。
+- `POST /api/admin/rank/games/save`：提交 `{id,name,enabled,revision,boards:[{id,name,unit,min,max,enabled}]}`，返回保存后的游戏配置。`revision` 为 0 表示新增，更新时传读取到的值。包名冲突或配置过期返回 409，应刷新后重新编辑。榜单按正整数最高分降序，自动支持三个周期。已保存的 ID 不能删除或重命名；停用不清除成绩，调整范围不追溯已有成绩。
+
+## 历史最佳补录
+
+`scores[].meta.restoreBest: true` 表示本机恢复的历史最佳。只参与全设备、同型号的总榜，不写日榜和周榜；同批次的新局分数仍按正常周期计算。`meta` 仅在归档前解析，不落库。应先部署支持此字段的 Worker 再发布手环端，旧服务会忽略标记。
 
 ## 型号范围
 

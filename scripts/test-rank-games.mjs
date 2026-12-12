@@ -23,7 +23,7 @@ async function bundle(game) {
   return result.outputFiles[0].text;
 }
 
-async function open(game, data, { offline, score, preload = true, boardFailure, holdBoard, status = "accepted", model = "  Band  10 " } = {}) {
+async function open(game, data, { offline, score, preload = true, boardFailure, holdBoard, status = "accepted", model = "  Band  10 ", product, remoteBest = 12 } = {}) {
   if (!fixtures.has(game)) fixtures.set(game, bundle(game));
   const sent = [];
   const connection = {
@@ -33,11 +33,12 @@ async function open(game, data, { offline, score, preload = true, boardFailure, 
       if (data.type === "board") {
         if (holdBoard) return;
         const board = boardFailure ? { type: "error", code: "SERVER_UNREACHABLE", message: "读取失败" }
-          : { type: "board-result", deviceModel: data.deviceModel, total: data.deviceModel ? 1 : 20, entries: [{r: 1, n: "星野", s: 12, me: 1}], me: {r: 1, s: 12} };
+          : { type: "board-result", deviceModel: data.deviceModel, total: data.deviceModel ? 1 : 20, entries: remoteBest ? [{r: 1, n: "星野", s: remoteBest, me: 1}] : [], me: remoteBest ? {r: 1, s: remoteBest} : null };
         connection.onmessage({ data: { ar: 1, id: data.id, ...board } });
         return;
       }
-      const results = data.scores.map(({ cid }) => ({ cid, status }));
+      if (!offline && status === "accepted") remoteBest = Math.max(remoteBest || 0, ...data.scores.map(s => s.value));
+      const results = data.scores.map(({ cid }) => ({ cid, status, best: remoteBest }));
       const reply = offline
         ? { type: "error", code: "SERVER_UNREACHABLE", message: "连接失败" }
         : { type: "sync-result", results };
@@ -50,7 +51,7 @@ async function open(game, data, { offline, score, preload = true, boardFailure, 
   };
   const device = { getInfo({success, fail}) {
     if (model === null) return fail();
-    success({model, deviceId: "NOT_FOR_UPLOAD", serial: "NOT_FOR_UPLOAD", brand: "TestBrand"});
+    success({model, product, deviceId: "NOT_FOR_UPLOAD", serial: "NOT_FOR_UPLOAD", brand: "TestBrand"});
   } };
   const system = { "@system.device": device, "@system.storage": storage, "@system.interconnect": { instance: () => connection } };
   const module = {};
@@ -83,7 +84,7 @@ test("old level stars are summed before manual upload, even on a cold start", as
     assert.equal(page.best, "6 星");
     const next = await open("angrybirds", data);
     await next.sync();
-    assert.equal(next.sent.length, 0);
+    assert.deepEqual(next.sent.map(x => x.type), ["board"]);
   }
 });
 
@@ -109,6 +110,26 @@ test("old match results never count as solo snooker clearances", async () => {
 });
 
 for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds", "stars", 120], ["watermelon", "classic", 8476]]) {
+  test(`${game}: ap must not mask the actual product name`, async () => {
+    const run = await open(game, new Map(), { model: "ap", product: "Xiaomi Smart Band 10", score });
+    assert.equal(run.page.model, "Xiaomi Smart Band 10");
+    await run.sync();
+    assert.equal(run.sent[0].deviceModel, "Xiaomi Smart Band 10");
+    assert.equal(run.sent[1].deviceModel, "Xiaomi Smart Band 10");
+  });
+  test(`${game}: restore an already synced local best after upgrading`, async () => {
+    const data = new Map([["kovela-rank.v1.best", JSON.stringify({[board]: score})], ["kovela-rank.v1.queue", "[]"]]);
+    const run = await open(game, data, {remoteBest: null});
+    assert.equal(run.page.pending, 0);
+    await run.sync();
+    const submissions = run.sent.filter(m => m.type === "sync");
+    assert.equal(submissions.length, 1, run.page.status);
+    assert.equal(submissions[0].scores[0].value, score);
+    assert.equal(submissions[0].scores[0].meta.restoreBest, true);
+    assert.equal(run.page.rows[0].score, score);
+    await run.sync();
+    assert.equal(run.sent.filter(m => m.type === "sync").length, 1);
+  });
   test(`${game}: new best survives failed sync, retry, restart and duplicate taps`, async () => {
     const data = game === "angrybirds" ? oldBirds() : new Map();
     const first = await open(game, data, { offline: true, score });
@@ -122,7 +143,7 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
     assert.equal(item.value, score);
     assert.equal(item.board, board);
     await retry.sync();
-    assert.deepEqual(retry.sent.map(x => x.type), ["sync", "board"]);
+    assert.deepEqual(retry.sent.map(x => x.type), ["sync", "board", "board"]);
     assert.equal(retry.sent[1].board, board);
     assert.equal(retry.sent[0].deviceModel, "Band 10");
     assert.equal(retry.sent[1].deviceModel, "Band 10");
@@ -131,7 +152,7 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
     assert.equal(retry.page.rows[0].name, "星野");
     assert.match(retry.page.mine, /第 1 名/);
     assert.equal(retry.page.pending, 0);
-    assert.match(retry.page.status, /没有新成绩/);
+    assert.match(retry.page.status, /云端已有/);
   });
   test(`${game}: browsing all models does not change the score's source`, async () => {
     const data = new Map();
@@ -160,13 +181,48 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
 }
 
 test("unknown, missing and invalid models gracefully use the global board", async () => {
-  for (const model of [null, "unknown", "未知设备", "N/A", "", "x".repeat(65), "a\\nb"]) {
+  for (const model of [null, "ap", "AP", "unknown", "未知设备", "N/A", "", "x".repeat(65), "a\\nb"]) {
     const run = await open("watermelon", new Map(), {model, score: 12});
     await run.sync();
     assert.ok(run.sent.every(message => !message.deviceModel));
     assert.match(run.page.heading, /全部型号/);
     assert.match(run.page.scopeAction, /未识别/);
   }
+});
+
+test("manual recovery checks the real model even on the global board and never overwrites a higher score", async () => {
+  const data = new Map([["kovela-rank.v1.best", '{"classic":5210}']]);
+  const run = await open("watermelon", data, {model:"ap", product:"Xiaomi Smart Band 9", remoteBest:8000});
+  await run.toggle();
+  await run.sync();
+  assert.deepEqual(run.sent.map(m => [m.type, m.deviceModel]), [["board",undefined],["board","Xiaomi Smart Band 9"],["board",undefined]]);
+  assert.equal(run.page.rows[0].score,8000);
+  assert.match(run.page.heading, /全部型号/);
+});
+
+test("if a smaller game result is queued, upload that and then restore the higher local best", async () => {
+  const data = new Map([["kovela-rank.v1.best", '{"classic":11879}']]);
+  const run = await open("watermelon", data, {score:300,remoteBest:null});
+  await run.sync();
+  assert.deepEqual(run.sent.map(m => m.type),["sync","sync","board"]);
+  assert.equal(run.sent[0].scores[0].value,300);
+  assert.equal(run.sent[0].scores[0].meta,undefined);
+  assert.equal(run.sent[1].scores[0].value,11879);
+  assert.equal(run.sent[1].scores[0].meta.restoreBest,true);
+});
+
+test("failed restore retries reuse the same id and do not swallow a later game", async () => {
+  const data = new Map([["kovela-rank.v1.best", '{"classic":11879}']]);
+  const first = await open("watermelon", data, {remoteBest:null, offline:true});
+  await first.sync();
+  assert.equal(first.page.pending,1);
+  const second = await open("watermelon", data, {score:300});
+  await second.sync();
+  const scores = second.sent[0].scores;
+  assert.equal(scores.length,2);
+  assert.equal(scores[0].cid,first.sent[1].scores[0].cid);
+  assert.equal(scores[1].value,300);
+  assert.equal(second.page.pending,0);
 });
 
 test("a failed refresh after upload keeps the saved score and cached board", async () => {

@@ -56,14 +56,14 @@ function service(game, board) {
     }).then(client.ready).then(function () {
       const score = GameStore.${history.read}()
       if (score > (client.best(board) || 0) && score <= ${board.max} && Math.floor(score) === score) {
-        return client.submit(board, score)
+        return client.submit(board, score, {meta: {restoreBest: true}})
       }
     }).then(function () { return client.cachedLeaderboard(board, "all", model) })
   }` : `cached(model) { return client.cachedLeaderboard(board, "all", model) }`;
   return `// ${banner}
 import storage from "@system.storage"
 import interconnect from "@system.interconnect"
-import {normalizeModel} from "./kovela-rank/model.js"
+import {watchModel} from "./kovela-rank/model.js"
 ${history ? `import GameStore from "${history.module}"\n` : ""}import {createKovelaRank, interconnectTransport} from "./kovela-rank/index.js"
 
 // 各页面独立打包；通过 $app.$def.rank 共享同一个本地队列和缓存。
@@ -95,12 +95,41 @@ function disconnect() {
   client.cancelRequests()
 }
 
+// 本机曾同步过不代表当前账号和型号仍有记录。显式点同步才联网核对，不能只看旧缓存。
+function syncScores(active, deviceModel) {
+  const best = client.best(board)
+  const canRestore = best >= 1 && best <= ${board.max} && Math.floor(best) === best
+  function checkActive() {
+    if (channel !== active) throw new Error("已离开排行榜")
+  }
+  function restore() {
+    checkActive()
+    return client.submit(board, best, {meta: {restoreBest: true}}).then(function () {
+      checkActive()
+      return client.sync({deviceModel})
+    })
+  }
+  if (client.pending() || !canRestore) {
+    return client.sync({deviceModel}).then(function (report) {
+      const result = report.boards[board]
+      // 旧榜已清空但玩家又打了一局较低的新分，保留本局后再补历史最佳。
+      if (canRestore && !report.remaining && !report.rejected.length && result && result.best < best) return restore()
+      return report
+    })
+  }
+  return client.leaderboard(board, {limit: 10, deviceModel}).then(function (current) {
+    checkActive()
+    if (current.me && current.me.score >= best) return {upToDate: current}
+    return restore()
+  })
+}
+
 // 只在手动操作时临时接入单例。非 ar 消息交回激活/换肤，结束后恢复原处理器。
 function request(upload, deviceModel) {
   const active = interconnectTransport({interconnect})
   active.onMessage(receive)
   channel = active
-  const result = upload ? client.sync({deviceModel}) : client.leaderboard(board, {limit: 10, deviceModel})
+  const result = upload ? syncScores(active, deviceModel) : client.leaderboard(board, {limit: 10, deviceModel})
   function release() {
     if (channel === active) disconnect()
   }
@@ -110,7 +139,7 @@ function request(upload, deviceModel) {
 
 export default {
   record, request, disconnect,
-  normalizeModel,
+  watchModel,
   best() { return client.best(board) },
   pending: client.pending,
   ${cached},
@@ -133,7 +162,7 @@ function page(board, script) {
       <text class="button" onclick="refresh">刷新榜单</text>
     </div>
     <text class="note">{{ status }}</text>
-    <text class="model" if="{{model}}">{{ model }}</text>
+    <text class="model" if="{{model}}">机型：{{ model }}</text>
     <text class="scope" onclick="toggleScope">{{ scopeAction }}</text>
     <text class="heading">{{ heading }}</text>
     <text class="caption">{{ mine }}</text>
@@ -165,8 +194,7 @@ function readModel() {
     const timer = setTimeout(function () { resolve("") }, 1200)
     function done(info) {
       clearTimeout(timer)
-      const raw = info && typeof info.model === "string" ? info.model : ""
-      resolve(raw)
+      resolve(info ? {model: info.model, product: info.product} : null)
     }
     try {
       device.getInfo({success: done, fail: function () { done(null) }})
@@ -183,9 +211,9 @@ export default {
   onShow() {
     const epoch = ++this.epoch
     this.busy = true
-    readModel().then((raw) => {
+    readModel().then((info) => {
       if (epoch !== this.epoch) return
-      const model = this.$app.$def.rank.normalizeModel(raw) || ""
+      const model = info ? this.$app.$def.rank.watchModel(info.model, info.product) : ""
       this.model = model
       this.sameModel = !!model
       this.loadScope(false)
@@ -253,12 +281,12 @@ export default {
   run(upload, synced) {
     if (this.busy) return
     const rank = this.$app.$def.rank
-    if (upload && !rank.pending()) {
-      this.status = rank.best() ? "没有新成绩待同步" : "${board.empty}"
+    if (upload && !rank.pending() && !rank.best()) {
+      this.status = "${board.empty}"
       return
     }
     this.busy = true
-    this.status = upload ? "正在同步…" : synced ? "已同步，正在刷新…" : "正在刷新…"
+    this.status = upload ? (rank.pending() ? "正在同步…" : "正在核对本机最佳…") : synced ? "已同步，正在刷新…" : "正在刷新…"
     const epoch = ++this.epoch
     // 部分固件的 app 定时器会挂起，页面仍可在协议最长等待时间后退出请求。
     this.timer = setTimeout(() => {
@@ -273,6 +301,14 @@ export default {
       if (!upload) {
         this.showBoard(data, false)
         this.finish(epoch, synced ? "已同步并刷新榜单" : "已刷新")
+      } else if (data.upToDate) {
+        if (this.sameModel || !this.model) {
+          this.showBoard(data.upToDate, false)
+          this.finish(epoch, "云端已有该成绩或更高分")
+        } else {
+          this.finish(epoch, "已同步")
+          this.run(false, true)
+        }
       } else if (data.rejected.length || data.remaining) {
         this.finish(epoch, data.rejected.length ? "成绩未被接收" : "稍后重试")
       } else {

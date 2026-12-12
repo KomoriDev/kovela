@@ -127,6 +127,9 @@ impl Slot {
             Record { value, at: now, device_model: score.device_model.clone() }
         };
         self.all = Some(merge(self.all.as_ref()));
+        if score.meta.as_ref().and_then(|m| m.get("restoreBest")).and_then(Value::as_bool) == Some(true) {
+            return;
+        }
         for (period, store) in [("week", &mut self.week), ("day", &mut self.day)] {
             let key = period_key(period, now);
             let previous = store.as_ref().filter(|(k, _)| *k == key).map(|(_, record)| record);
@@ -432,6 +435,19 @@ mod tests {
         let a = db.session(&profile("1", "Alice")).token;
         let error = db.submit(&a, "com.other.game", &[score("aaaaaaaaaaaaaaaa", 1)], NOW).unwrap_err();
         assert_eq!(error.code, "UNKNOWN_GAME");
+    }
+
+    #[test]
+    fn historical_score_does_not_beat_today_on_period_boards() {
+        let mut db = db();
+        let token = db.session(&profile("1", "Alice")).token;
+        let mut history = score("aaaaaaaaaaaaaaaa", 11879);
+        history.meta = Some(json!({"restoreBest":true}));
+        db.submit(&token, GAME, &[history,score("bbbbbbbbbbbbbbbb",300)], NOW).unwrap();
+        for (period,expected) in [("all",11879),("week",300),("day",300)] {
+            let page = db.entries(Some(&token), GAME, "classic", period, 10, false, "", NOW).unwrap();
+            assert_eq!(page.me.unwrap().value,Number::from(expected));
+        }
     }
 
     #[test]

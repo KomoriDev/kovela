@@ -25,7 +25,7 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql"]) {
+  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql"]) {
     if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
@@ -63,6 +63,65 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   }
   return { env, db, worker, call };
 }
+
+test("admin publishes multiple boards, enforces limits and can pause without losing scores", async (t) => {
+  const { env, worker, call } = await ranking(t);
+  const key = "c".repeat(64);
+  env.PUBLIC_ORIGIN = "https://kovela.example";
+  env.ADMIN_KEY = key;
+  async function admin(input?: unknown, status = 200, token = key) {
+    const url = "https://kovela.example/api/admin/rank/games" + (input ? "/save" : "");
+    const response = await worker.fetch(new Request(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input ?? {}),
+    }), env);
+    const data = await response.json();
+    assert.equal(response.status, status, JSON.stringify(data));
+    return data;
+  }
+  const board = { id: "solo", name: "单人", unit: "分", min: 2, max: 10, enabled: true };
+  const draft = { id: "org.example.newgame", name: "新游戏", enabled: true, revision: 0,
+    boards: [board, { ...board, id: "extra", name: "挑战" }] };
+  await admin(undefined, 401, "");
+  await admin(draft, 401, "d".repeat(64));
+  assert.equal((await admin()).games.length, 3);
+  for (const change of [{ id: "invalid" }, { boards: [board, board] },
+    { boards: [{ ...board, id: "../" }] }, { boards: [{ ...board, min: 11 }] },
+    { boards: [{ ...board, max: 2.5 }] }, { boards: [{ ...board, enabled: false }] }]) {
+    await admin({ ...draft, ...change }, 400);
+  }
+  const game = await admin(draft);
+  assert.deepEqual(game, { ...draft, revision: 1 });
+  await admin(draft, 409);
+  await admin({ ...game, boards: [board] }, 400);
+  const base = "/games/" + game.id;
+  const list = base + "/boards/extra/entries";
+  const published = await call(base);
+  assert.equal(published.boards.length, 2);
+  assert.deepEqual(published.boards[1].limits, { min: 2, max: 10 });
+  assert.equal(published.revision, undefined);
+  assert.deepEqual((await call("/games?packages=" + game.id)).games, [published]);
+  const { token } = await call("/sessions", "POST", {
+    profile: { source: "host", id: "test", name: "玩家" }, ownerKey: "a".repeat(64),
+  }, undefined, 201);
+  const submit = () => call(base + "/scores:batch", "POST", {
+    scores: [1, 10, 11].map((value) => ({ clientId: crypto.randomUUID(), board: "extra", value, achievedAt: Date.now() })),
+  }, token);
+  assert.deepEqual((await submit()).results.map((r) => r.status), ["rejected", "accepted", "rejected"]);
+  const edited = await admin({ ...game, name: "改名", boards: [board, { ...game.boards[1], enabled: false }] });
+  await admin(game, 409);
+  assert.equal((await call(base)).boards.length, 1);
+  await call(list, "GET", undefined, undefined, 404);
+  assert.equal((await submit()).results[1].reason, "UNKNOWN_BOARD");
+  const paused = await admin({ ...edited, enabled: false });
+  assert.equal((await call("/games")).games.length, 3);
+  await call(base + "/scores:batch", "POST", {}, token, 404);
+  assert.deepEqual((await admin()).games.at(-1), paused);
+  await admin({ ...paused, enabled: true, boards: game.boards });
+  assert.equal((await call(base)).name, "改名");
+  assert.equal((await call(list)).entries[0].value, 10);
+});
 
 test("Kovela Rank: plugin contract on real local D1", async (t) => {
   const { env, db, worker, call } = await ranking(t);
@@ -245,7 +304,8 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   }), measuredEnv);
   assert.deepEqual(await response.json(), large);
   t.diagnostic(`1000 players, rank 900, top 10: ${costs.join(" + ")} = ${costs.reduce((a,b)=>a+b,0)} rows read`);
-  assert.equal(costs.length, 4); // No directory work for existing clients.
+  assert.equal(costs.length, 5); // Catalog, session, personal rank, count and page.
+  assert.equal(costs[0], 1); // One indexed package lookup, not a scan of the catalog.
   await db.prepare(`INSERT INTO rank_model_bests(player,game,board,period,bucket,value,achieved_at,seq,hidden,device_model)
     SELECT player,game,board,period,bucket,value,achieved_at,seq,hidden,
       CASE WHEN value=999 THEN 'Band Pro' WHEN value%2 THEN 'Band 9' ELSE 'band 9' END
@@ -256,8 +316,8 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   assert.equal(tiny.total, 1);
   assert.equal(tiny.entries[0].deviceModel, "Band Pro");
   assert.deepEqual(tiny.deviceModels, ["band 9", "Band Pro"]);
-  t.diagnostic(`1000 model rows, 2 models, 1 match: ${costs.join(" + ")} rows read (count, page, directory)`);
-  assert.equal(costs.length, 3);
+  t.diagnostic(`1000 model rows, 2 models, 1 match: ${costs.join(" + ")} rows read (catalog, count, page, directory)`);
+  assert.equal(costs.length, 4);
   assert.ok(costs.every(n => n < 30), `model lookup must seek rather than scan: ${costs}`);
 });
 
@@ -475,12 +535,35 @@ test("model bests are independent, case-insensitive and use the winning spelling
   assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_model_bests WHERE player=?").bind(a.player.id).first("n"), 0);
 });
 
+test("historical best only affects all-time boards, including in a mixed batch", async t => {
+  const {call} = await ranking(t);
+  const {token} = await call("/sessions", "POST", {
+    profile: {source: "host", id: "returning", name: "玩家"}, ownerKey: "a".repeat(64),
+  }, undefined, 201);
+  const history = { ...record("restore", 11879, "Band 10"), meta: {restoreBest: true} };
+  const send = (scores: unknown[]) => call(melon + "/scores:batch", "POST", {scores}, token);
+  const list = (period: string, model: string) => call(melonList + "?period=" + period + model, "GET", undefined, token);
+  await send([history]);
+  for (const model of ["", "&deviceModel=Band+10"]) {
+    assert.equal((await list("all", model)).me.value,11879);
+    assert.equal((await list("week", model)).total,0);
+    assert.equal((await list("day", model)).total,0);
+  }
+  const mixed = await send([history, { ...history, clientId: "b".repeat(16), value: 12000 }, record("today", 300, "Band 10")]);
+  assert.equal(mixed.results[0].status,"duplicate");
+  for (const model of ["", "&deviceModel=Band+10"]) {
+    assert.equal((await list("all", model)).me.value,12000);
+    assert.equal((await list("week", model)).me.value,300);
+    assert.equal((await list("day", model)).me.value,300);
+  }
+});
+
 test("model validation keeps placeholders out and rejects invalid filters", async t => {
   const {call} = await ranking(t);
   const {token} = await call("/sessions", "POST", {
     profile: {source: "host", id: "user", name: "玩家"}, ownerKey: "b".repeat(64),
   }, undefined, 201);
-  const unknown = [undefined,"", " ", "UNKNOWN", "unknown device", "N/A", "--", "未识别", "未知设备", "手表", "watch", "null"];
+  const unknown = [undefined,"", " ", "UNKNOWN", "unknown device", "N/A", "--", "未识别", "未知设备", "手表", "watch", "null", "ap", "AP"];
   const invalid = [null, 123, {}, [], "x".repeat(65), "X\n", "X\t2", "x\0", "<img>", "x\u200b", "a\u202e", "😘"];
   const submit = async (models: unknown[], prefix: string) => (await call(melon + "/scores:batch", "POST", {
     scores: models.map((m,i) => record(prefix + i, 10 + i, m)),

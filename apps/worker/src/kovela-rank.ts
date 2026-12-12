@@ -1,38 +1,11 @@
 import { digest, HttpError, randomToken } from "./http";
 import { serveAvatar, updateAvatar } from "./rank-avatar";
+import { rankGame, rankGames, type Game } from "./rank-catalog";
 import { normalizeModel } from "../../../packages/kovela-rank/src/model.js";
 
 export const rankPrefix = "/api/kovela-rank/v1";
 const day = 86_400_000;
-const periods = ["all", "week", "day"];
-const board = (id: string, name: string, unit: string, max: number) => ({
-  id,
-  name,
-  unit,
-  periods,
-  order: "desc",
-  format: "integer",
-  aggregate: "best",
-  limits: { min: 1, max },
-});
-const games = [
-  {
-    id: "com.komoridev.billiard",
-    name: "口袋台球",
-    boards: [board("snooker", "单人斯诺克清台", "分", 147)],
-  },
-  {
-    id: "com.komoridev.angrybirds",
-    name: "愤怒的小鸟",
-    boards: [board("stars", "总星数", "星", 120)],
-  },
-  {
-    id: "com.komoridev.watermelon",
-    name: "合成大西瓜",
-    boards: [board("classic", "单局最高分", "分", 9999999)],
-  },
-];
-type Game = (typeof games)[number];
+
 type Body = Record<string, unknown>;
 type Player = { id: string; name: string; hidden: number; avatar_hash: string | null };
 type SignedIn = Player & { can_manage: number };
@@ -241,16 +214,18 @@ function writeBests(db: D1Database, byModel: boolean) {
   const partition = byModel ? "board, model COLLATE NOCASE" : "board";
   return db.prepare(`WITH fresh AS (
     SELECT r.seq, json_extract(s.value,'$.board') AS board, json_extract(s.value,'$.value') AS score,
-      json_extract(s.value,'$.at') AS at, json_extract(s.value,'$.deviceModel') AS model, p.hidden
+      json_extract(s.value,'$.at') AS at, json_extract(s.value,'$.deviceModel') AS model,
+      json_extract(s.value,'$.restoreBest') AS historical, p.hidden
     FROM json_each(?) s CROSS JOIN rank_receipts r JOIN rank_players p ON p.id=r.player
     WHERE r.player=? AND r.game=? AND r.client_id=json_extract(s.value,'$.clientId') AND r.batch=?
   ), winners AS (
-    SELECT *,row_number() OVER (PARTITION BY ${partition} ORDER BY score DESC,seq) AS n
-    FROM fresh ${byModel ? "WHERE model<>''" : ""}
+    SELECT fresh.*,t.key AS period,t.value AS bucket,
+      row_number() OVER (PARTITION BY ${partition},t.key ORDER BY score DESC,seq) AS n
+    FROM fresh CROSS JOIN json_each(?) t
+    WHERE (t.key='all' OR historical=0) ${byModel ? "AND model<>''" : ""}
   )
   INSERT INTO ${table}(player,game,board,period,bucket,value,achieved_at,seq,hidden,device_model)
-    SELECT ?,?,w.board,t.key,t.value,w.score,w.at,w.seq,w.hidden,w.model
-    FROM winners w CROSS JOIN json_each(?) t WHERE n=1
+    SELECT ?,?,board,period,bucket,score,at,seq,hidden,model FROM winners WHERE n=1
     ON CONFLICT(player,game,board,period${byModel ? ",device_model" : ""})
     DO UPDATE SET bucket=excluded.bucket,value=excluded.value,achieved_at=excluded.achieved_at,
       seq=excluded.seq,device_model=excluded.device_model
@@ -273,6 +248,7 @@ async function submit(
     value: number;
     at: number;
     deviceModel: string;
+    restoreBest: boolean;
   }[] = [];
   const results = scores.map((score: unknown) => {
     if (
@@ -305,6 +281,7 @@ async function submit(
       board: def.id,
       value,
       deviceModel,
+      restoreBest: object(score.meta) && score.meta.restoreBest === true,
       at: achievedAt > now + 300000 ? now : achievedAt,
     });
     return { clientId, status: "pending" };
@@ -329,7 +306,7 @@ async function submit(
       )
       .bind(player, game.id, batch, now, payload),
     ...writes.map((stmt) =>
-      stmt.bind(payload, player, game.id, batch, player, game.id, JSON.stringify(buckets(now))),
+      stmt.bind(payload, player, game.id, batch, JSON.stringify(buckets(now)), player, game.id),
     ),
     ...scopes.map(({ board, deviceModel }) =>
       personalBest(db, player, game.id, board, "all", 0, deviceModel),
@@ -449,9 +426,7 @@ export async function rankRequest(
   if (method === "GET" && image) return serveAvatar(db, image[1], headers);
   if (method === "GET" && path === "/games") {
     const packages = url.searchParams.get("packages")?.split(",").slice(0, 50);
-    return json({
-      games: packages ? games.filter((g) => packages.includes(g.id)) : games,
-    });
+    return json({ games: await rankGames(db, packages) });
   }
   if (method === "POST" && path === "/sessions")
     return json(await session(db, body, url.origin), 201);
@@ -502,8 +477,7 @@ export async function rankRequest(
   }
   const match = /^\/games\/([^/]+)(.*)$/.exec(path);
   if (match) {
-    const game = games.find((g) => g.id === match[1]);
-    if (!game) throw new HttpError(404, "UNKNOWN_GAME", "该游戏未接入排行榜。");
+    const game = await rankGame(db, match[1]);
     const route = match[2];
     if (method === "GET" && !route) return json(game);
     const listing = /^\/boards\/([^/]+)\/entries$/.exec(route);

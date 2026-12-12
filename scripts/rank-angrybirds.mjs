@@ -39,7 +39,7 @@ export function angryBirdsPage(script) {
       </div>
       <text class="status" if="{{status}}">{{status}}</text>
 
-      <text class="model" if="{{model}}">{{model}}</text>
+      <text class="model" if="{{model}}">机型：{{model}}</text>
       <text class="scope" onclick="toggleScope">{{scopeAction}}</text>
       <text class="section">{{heading}}</text>
       <div class="shadow">

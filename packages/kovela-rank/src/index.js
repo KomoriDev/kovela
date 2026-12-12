@@ -175,7 +175,8 @@ export function createKovelaRank(options) {
         queue.push(entry);
       } else {
         const index = queue.findIndex(function (item) {
-          return item.board === board;
+          // 总榜补录不能吞掉一局要参与日榜和周榜的新成绩，反之亦然。
+          return item.board === board && !!(item.meta && item.meta.restoreBest) === !!(meta && meta.restoreBest);
         });
         if (index < 0) queue.push(entry);
         else if (config.aggregate === "latest" || better(config.order, value, queue[index].value)) {

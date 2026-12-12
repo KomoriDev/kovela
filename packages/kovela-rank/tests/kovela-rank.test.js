@@ -295,7 +295,7 @@ test("同型号榜不复用全榜或其他型号的缓存，旧插件回包不�
   assert.equal((await rank.cachedLeaderboard("classic", "all", "Band 10")).total, 7);
 });
 
-test("排行榜与头像分片", async () => {
+test("排行榜与头像分片", { timeout: 5000 }, async () => {
   // 一个最小的合法 PNG 头部 + 填充。
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
   const base64 = png.toString("base64");
@@ -323,14 +323,18 @@ test("排行榜与头像分片", async () => {
     { file },
   );
   const updates = [];
-  const board = await rank.leaderboard("classic", { limit: 5, onUpdate: (next) => updates.push(next) });
+  const update = Promise.withResolvers();
+  const board = await rank.leaderboard("classic", { limit: 5, onUpdate(next) {
+    updates.push(next);
+    update.resolve();
+  } });
   assert.equal(board.entries.length, 2);
   assert.equal(board.entries[0].avatar, "");
   assert.equal(board.entries[1].me, true);
   assert.deepEqual(board.me, { rank: 2, score: 87400 });
   assert.equal(connection.sent[0].limit, 5);
   assert.deepEqual(connection.sent[0].have, []);
-  await wait(30);
+  await update.promise;
   assert.equal(updates.length, 1);
   assert.equal(updates[0].entries[0].avatar, "internal://files/kovela-rank/avatars/03bd77e0.png");
   assert.deepEqual(Buffer.from(file.files["internal://files/kovela-rank/avatars/03bd77e0.png"]), png);

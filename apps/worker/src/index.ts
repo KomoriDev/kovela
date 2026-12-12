@@ -1,5 +1,6 @@
 import { Context } from "cordis";
 import { rankRequest, rankPrefix, pruneRank } from "./kovela-rank";
+import { adminRankGames, saveRankGame } from "./rank-catalog";
 import { HttpError, digest, randomToken } from "./http";
 import AfdianService, {
   AfdianError,
@@ -903,6 +904,9 @@ export function createWorker(
       for (let i = 0; i < expectedHash.length; i += 1) difference |= expectedHash.charCodeAt(i) ^ suppliedHash.charCodeAt(i);
       if (!supplied || difference !== 0) throw new HttpError(401, "ADMIN_AUTH", "管理员访问密钥不正确。");
       if (url.pathname === "/api/admin/session") return { authenticated: true };
+      if (url.pathname === "/api/admin/rank/games") return adminRankGames(env.DB);
+      if (url.pathname === "/api/admin/rank/games/save")
+        return saveRankGame(env.DB, await bodyOf(request));
     }
     const body = await bodyOf(request, url.pathname === "/api/webhooks/afdian");
     if (url.pathname === "/api/orders/verify" && !verificationEnabled)
