@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from "vue-router";
+import { postBySlug } from "./data/posts";
 
 declare module "vue-router" {
   interface RouteMeta {
@@ -19,6 +20,19 @@ export const router = createRouter({
       meta: { label: "总览", caption: "Overview" },
     },
     {
+      path: "/blog",
+      name: "blog",
+      component: () => import("./pages/BlogPage.vue"),
+      meta: { label: "博客", caption: "Blog" },
+    },
+    {
+      path: "/blog/:slug",
+      name: "post",
+      component: () => import("./pages/PostPage.vue"),
+      meta: { label: "博客", caption: "Blog" },
+      beforeEnter: (to) => (postBySlug(String(to.params.slug)) ? true : "/blog"),
+    },
+    {
       path: "/about",
       name: "about",
       component: () => import("./pages/AboutPage.vue"),
@@ -31,5 +45,7 @@ export const router = createRouter({
 });
 
 router.afterEach((to) => {
-  document.title = to.name === "overview" ? "Kovela" : `${to.meta.label} · Kovela`;
+  const post = to.name === "post" ? postBySlug(String(to.params.slug)) : undefined;
+  document.title =
+    to.name === "overview" ? "Kovela" : `${post?.title ?? to.meta.label} · Kovela`;
 });

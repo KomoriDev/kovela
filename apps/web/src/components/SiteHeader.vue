@@ -8,6 +8,7 @@ import { AFDIAN_ORDERS_URL } from "../data/games";
 
 const links = [
   { to: "/", label: "总览", caption: "Overview" },
+  { to: "/blog", label: "博客", caption: "Blog" },
   { to: "/about", label: "关于", caption: "About" },
 ];
 
@@ -17,9 +18,13 @@ const indicator = ref<HTMLElement>();
 const hovered = ref<string>();
 const { y, direction } = useScrollState();
 
+/** Nav entry that owns the current route, so /blog/:slug keeps 博客 lit. */
+const section = computed(
+  () => links.find((link) => link.to !== "/" && route.path.startsWith(link.to))?.to ?? route.path,
+);
 const scrolled = computed(() => y.value > 24);
 const hidden = computed(() => y.value > 180 && direction.value > 0);
-const lit = computed(() => hovered.value ?? route.path);
+const lit = computed(() => hovered.value ?? section.value);
 
 function linkFor(path: string) {
   return nav.value?.querySelector<HTMLElement>(`[data-path="${path}"]`);
@@ -43,24 +48,21 @@ function enter(path: string) {
 }
 function settle() {
   hovered.value = undefined;
-  moveTo(route.path);
+  moveTo(section.value);
 }
 function onResize() {
-  moveTo(route.path, true);
+  moveTo(section.value, true);
 }
 
-watch(
-  () => route.path,
-  async (path) => {
-    await nextTick();
-    moveTo(path);
-  },
-);
+watch(section, async (path) => {
+  await nextTick();
+  moveTo(path);
+});
 onMounted(async () => {
-  moveTo(route.path, true);
+  moveTo(section.value, true);
   window.addEventListener("resize", onResize);
   await document.fonts.ready;
-  moveTo(route.path, true);
+  moveTo(section.value, true);
 });
 onBeforeUnmount(() => window.removeEventListener("resize", onResize));
 </script>
