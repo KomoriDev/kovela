@@ -1,4 +1,4 @@
-import { avatarPath, initial, periods, type Poster } from "./rank";
+import { avatarPath, deviceScope, initial, periods, sourceModel, type Poster } from "./rank";
 
 // Use the proxy even for production avatar URLs. Only raster images fetched from
 // this origin can enter the canvas, and a failed image never blocks a scorecard.
@@ -38,6 +38,7 @@ const display = '"Anton", Impact, sans-serif';
 export async function renderPoster({
   game,
   period,
+  deviceModel,
   entries,
   date,
   personal,
@@ -123,8 +124,9 @@ export async function renderPoster({
   text("Kovela", mark ? 98 : 44, 59, 28);
   text("RANK  /  " + periods[period], 674, 59, 20, ink, 320, "right");
   box(44, 100, 632, 5, 3, brand);
-  text(game.name, 44, 166, 48);
-  text(game.board.name, 46, 221, 23, muted);
+  text(game.name, 44, 149, 44, ink, 480);
+  text(game.board.name, 46, 197, 22, muted, 480);
+  text(`设备范围 · ${deviceScope(deviceModel)}`, 46, 234, 19, ink, 480);
   if (logo) {
     ctx.save();
     ctx.translate(609, 179);
@@ -139,7 +141,8 @@ export async function renderPoster({
     const entry = entries[0];
     box(42, 273, 636, 524, 32, ink);
     portrait(0, 80, 314, 80);
-    text(entry.player.name, 184, 355, 32, "white", 450);
+    text(entry.player.name, 184, 334, 32, "white", 450);
+    text(`成绩设备 · ${sourceModel(entry)}`, 184, 379, 19, "#bac5ce", 450);
     box(80, 431, 560, 1, 0, "#41464d");
     text("排名", 82, 493, 22, "#bac5ce");
     text(`#${entry.rank}`, 638, 493, 46, "white", 410, "right", true);
@@ -177,7 +180,8 @@ export async function renderPoster({
         true,
       );
       portrait(i, 119, y - 24, 48);
-      text(entry.player.name, 184, y, 24, color, 273);
+      text(entry.player.name, 184, y - 12, 23, color, 273);
+      text(sourceModel(entry), 184, y + 16, 16, i === 0 ? "#bac5ce" : muted, 273);
       text(
         entry.value.toLocaleString("zh-CN"),
         617,

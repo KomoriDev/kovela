@@ -121,7 +121,7 @@ fn consent_card(s: &State) -> ui::Element {
     let mut body = card()
         .child(text("公开你的昵称和成绩", 16, color::ON_SURFACE))
         .child(text(
-            "开启后将上传 AstroBox 账号标识、设备型号和成绩。官网和分享图会公开昵称、型号、成绩及可选头像。可在设置中隐藏或删除；换机或卸载后可能无法管理原成绩。",
+            "同一 AstroBox 账号跨端共用排名。开启后会上传账号标识、终端摘要、型号及成绩。公开昵称、型号、成绩和可选头像。请在升级前备份管理凭据。",
             13,
             color::MUTED,
         ));
@@ -273,17 +273,33 @@ fn input(placeholder: &str, value: &str, event: &str) -> ui::Element {
 fn settings_card(s: &State) -> ui::Element {
     let mut privacy = card().child(theme::section("账号与隐私"));
     if s.settings.consent {
-        let mut avatar_actions = theme::row(8).child(equal_button(if s.settings.share_avatar { "更新头像" } else { "公开头像" }, "avatar-update", false));
-        if s.settings.share_avatar || s.settings.session.as_ref().is_some_and(|v| v.player.avatar.is_some()) {
-            avatar_actions = avatar_actions.child(equal_button("移除头像", "avatar-remove", false));
+        privacy = privacy.child(profile_row(s));
+        if let Some(saved) = s.settings.session.as_ref().filter(|_| s.profile.is_some()) {
+            if !s.settings.is_local() {
+                let role = if saved.can_manage { "管理终端" } else { "同步终端" };
+                let short_id: String = saved.player.id.chars().take(8).collect();
+                privacy = privacy.child(theme::label(&format!("{role} · 玩家 ID 前缀 {short_id}")));
+                privacy = if saved.can_manage {
+                    privacy.child(theme::label("升级插件可能清空本地凭据。请先备份，以便恢复资料管理权限。"))
+                        .child(button("备份管理凭据", "management-export", false))
+                } else {
+                    privacy.child(theme::label("本终端可同步成绩和查看本人排名。要管理资料，请导入原终端的备份。"))
+                        .child(button("恢复管理凭据", "management-restore", false))
+                };
+            }
+            if saved.can_manage {
+                let mut avatar_actions = theme::row(8).child(equal_button(if s.settings.share_avatar { "更新头像" } else { "公开头像" }, "avatar-update", false));
+                if s.settings.share_avatar || saved.player.avatar.is_some() || s.settings.hidden {
+                    avatar_actions = avatar_actions.child(equal_button("移除头像", "avatar-remove", false));
+                }
+                privacy = privacy.child(avatar_actions)
+                    .child(button(if s.settings.hidden { "恢复上榜" } else { "隐藏排名" }, "hide-toggle", false))
+                    .child(theme::link("删除我的数据", "delete-me").text_color(theme::color::ERROR));
+            }
+        } else {
+            privacy = privacy.child(button("重新读取账号", "refresh", false));
         }
-        privacy = privacy
-            .child(profile_row(s))
-            .child(avatar_actions)
-            .child(theme::row(8)
-                .child(equal_button(if s.settings.hidden { "恢复上榜" } else { "隐藏排名" }, "hide-toggle", false))
-                .child(equal_button("停止上传", "consent-revoke", false)))
-            .child(theme::link("删除我的数据", "delete-me").text_color(theme::color::ERROR));
+        privacy = privacy.child(button("停止本机上传", "consent-revoke", false));
     } else {
         privacy = privacy.child(text("尚未开启上传", 13, color::MUTED));
     }

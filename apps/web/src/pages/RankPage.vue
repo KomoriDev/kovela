@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -9,6 +8,7 @@ import {
 } from "vue";
 import {
   ArrowUpRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ImageDown,
@@ -16,16 +16,19 @@ import {
   RefreshCw,
   Share2,
   Trophy,
+  Watch,
   WifiOff,
 } from "lucide-vue-next";
 import { astroboxUrl } from "../data/games";
 import {
   avatarPath,
+  deviceScope,
   formatDate,
   initial,
   periods,
   ranking,
   rankingGames,
+  sourceModel,
   type Entry,
   type Period,
   type Poster,
@@ -38,6 +41,8 @@ import RankShare from "../components/RankShare.vue";
 const games = shallowRef<RankedGame[]>([]);
 const game = shallowRef<RankedGame>();
 const period = ref<Period>("all");
+const deviceModel = ref("");
+const deviceModels = shallowRef<string[]>([]);
 const result = shallowRef<Ranking>();
 const podium = shallowRef<Entry[]>([]);
 const cursors = ref([""]);
@@ -70,15 +75,24 @@ async function load() {
       game.value = catalog[0];
       if (!game.value) return;
     }
-    const data = await ranking(
-      game.value,
-      period.value,
-      cursors.value[page.value - 1],
-      active.signal,
-    );
-    if (active.signal.aborted) return;
+    const cursor = cursors.value[page.value - 1];
+    const model = deviceModel.value;
+    const data = await ranking(game.value, period.value, cursor, active.signal, model);
+    if (request !== active || active.signal.aborted) return;
+    // Options cover the whole board, including on empty daily/weekly pages.
+    if (!cursor) {
+      deviceModels.value = Array.isArray(data.deviceModels)
+        ? [...new Set(data.deviceModels.filter((m) => typeof m === "string" && m.trim()))]
+        : [];
+    }
+    // A retired model or an older API must never label global results as filtered.
+    if (model && (data.deviceModel !== model || !deviceModels.value.includes(model))) {
+      select(game.value, period.value, "");
+      return;
+    }
+    if (data.deviceModel && data.deviceModel !== model) throw new Error("Unexpected device scope");
     result.value = data;
-    if (page.value === 1) {
+    if (!cursor) {
       podium.value = data.entries.slice(0, 5);
       snapshot = formatDate(Date.now());
     }
@@ -93,7 +107,12 @@ async function load() {
   }
 }
 
-function select(selected: RankedGame, next: Period) {
+function select(selected: RankedGame, next: Period, model = deviceModel.value) {
+  if (game.value?.productId !== selected.productId || game.value.board.id !== selected.board.id) {
+    deviceModels.value = [];
+    model = "";
+  }
+  deviceModel.value = model;
   game.value = selected;
   period.value = selected.board.periods.includes(next)
     ? next
@@ -103,22 +122,27 @@ function select(selected: RankedGame, next: Period) {
   void load();
 }
 
-async function turn(forward: boolean) {
+function changeModel(event: Event) {
+  if (game.value) select(game.value, period.value, (event.target as HTMLSelectElement).value);
+}
+
+function turn(forward: boolean) {
+  if (loading.value) return;
   if (forward && result.value?.nextCursor)
     cursors.value.push(result.value.nextCursor);
   else if (!forward && page.value > 1) cursors.value.pop();
   else return;
   if (table.value)
     scrollToTarget(table.value, { offset: -90, immediate: true });
-  await nextTick();
   void load();
 }
 
 function share(entry?: Entry) {
-  if (!game.value) return;
+  if (!game.value || !result.value || loading.value || failed.value) return;
   poster.value = {
     game: game.value,
     period: period.value,
+    deviceModel: deviceModel.value,
     personal: !!entry,
     entries: entry ? [entry] : podium.value,
     date: entry ? formatDate(entry.achievedAt) : snapshot,
@@ -185,6 +209,22 @@ onBeforeUnmount(() => {
               >
             </p>
           </div>
+          <label class="model-filter">
+            <Watch :size="16" aria-hidden="true" />
+            <select
+              id="rank-device-model"
+              name="deviceModel"
+              aria-label="设备型号"
+              :value="deviceModel"
+              :title="deviceScope(deviceModel)"
+              :disabled="!deviceModels.length"
+              @change="changeModel"
+            >
+              <option value="">{{ deviceScope("") }}</option>
+              <option v-for="model in deviceModels" :key="model" :value="model">{{ model }}</option>
+            </select>
+            <ChevronDown :size="15" aria-hidden="true" />
+          </label>
           <div class="tools">
             <div class="period" role="group" aria-label="榜单周期">
               <button
@@ -233,7 +273,10 @@ onBeforeUnmount(() => {
                     @error="($event.target as HTMLImageElement).hidden = true"
                   />
                 </span>
-                <bdi :title="entry.player.name">{{ entry.player.name }}</bdi>
+                <div class="identity">
+                  <bdi :title="entry.player.name">{{ entry.player.name }}</bdi>
+                  <bdi class="device-model" :title="sourceModel(entry)">{{ sourceModel(entry) }}</bdi>
+                </div>
               </div>
               <span class="date">{{ formatDate(entry.achievedAt) }}</span>
               <span class="score"
@@ -440,6 +483,44 @@ aside {
   font-size: 13px;
   margin-top: 6px;
 }
+.model-filter {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  max-width: 224px;
+  margin-left: auto;
+}
+.model-filter select {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 46px;
+  padding: 0 32px 0 38px;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  border-radius: 24px;
+  border: 1px solid var(--line);
+  background: #fff9;
+  cursor: pointer;
+}
+.model-filter select:hover:not(:disabled) {
+  background: white;
+  border-color: var(--line-2);
+}
+.model-filter select:disabled {
+  cursor: default;
+  color: var(--fg-2);
+  opacity: 1;
+}
+.model-filter svg {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--fg-2);
+  pointer-events: none;
+}
+.model-filter svg:first-child { left: 14px; }
+.model-filter svg:last-child { right: 12px; }
 .period {
   display: flex;
   padding: 4px;
@@ -540,10 +621,21 @@ li:is([data-position="1"], [data-position="2"], [data-position="3"]) .number {
 .avatar img[hidden] {
   display: none;
 }
-bdi {
+.identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 3px;
+}
+.identity bdi {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.device-model {
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--fg-2);
 }
 .date {
   color: var(--fg-2);
@@ -599,6 +691,11 @@ nav .icon,
       transform: rotate(360deg);
     }
   }
+}
+@media (min-width: 941px) and (max-width: 1090px) {
+  .period button { width: 48px; }
+  .toolbar h2 { font-size: 22px; }
+  .tools { gap: 6px; }
 }
 @media (max-width: 940px) {
   .rank-page {
@@ -670,6 +767,14 @@ nav .icon,
     gap: 4px;
     margin-left: auto;
   }
+  .model-filter {
+    order: 1;
+    flex: 0 0 100%;
+    max-width: none;
+  }
+  .model-filter select {
+    height: 40px;
+  }
   .period button {
     width: 44px;
     height: 32px;
@@ -712,13 +817,33 @@ nav .icon,
     margin-left: auto;
   }
 }
+@media (max-width: 500px) {
+  /* Give the source model the score column too, without losing the avatar. */
+  li.columns {
+    grid-template-columns: 38px 33px minmax(0, 1fr) auto 36px;
+    grid-template-areas:
+      "position avatar player score share"
+      "position avatar model model share";
+    align-content: center;
+    row-gap: 2px;
+  }
+  .player, .identity { display: contents; }
+  .number { grid-area: position; }
+  .avatar { grid-area: avatar; }
+  .identity bdi:first-child { grid-area: player; }
+  .device-model { grid-area: model; }
+  .score { grid-area: score; white-space: nowrap; }
+  li .icon { grid-area: share; }
+}
 @media (max-width: 370px) {
   .rank-head h1 {
     font-size: 30px;
   }
   .toolbar {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
   }
+  .model-filter { margin-left: 0; }
   .tools {
     margin-left: 0;
   }

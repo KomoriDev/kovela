@@ -280,6 +280,21 @@ test("进度：没有本地修改时直接采用服务端版本", async () => {
   assert.deepEqual(seen, [{ level: 7 }]);
 });
 
+test("同型号榜不复用全榜或其他型号的缓存，旧插件回包不会标为同型号", async () => {
+  const { rank } = setup((message) => [{
+    ar: 1, id: message.id, type: "board-result", entries: [],
+    deviceModel: message.deviceModel === "旧插件" ? undefined : message.deviceModel,
+    total: message.deviceModel ? 7 : 18,
+  }]);
+  await rank.leaderboard("classic");
+  await rank.leaderboard("classic", {deviceModel: "Band 10"});
+  assert.equal((await rank.cachedLeaderboard("classic")).total, 18);
+  assert.equal((await rank.cachedLeaderboard("classic", "all", "band 10")).total, 7);
+  assert.equal(await rank.cachedLeaderboard("classic", "all", "Band 9"), null);
+  await assert.rejects(rank.leaderboard("classic", {deviceModel: "旧插件"}), {code: "MODEL_UNSUPPORTED"});
+  assert.equal((await rank.cachedLeaderboard("classic", "all", "Band 10")).total, 7);
+});
+
 test("排行榜与头像分片", async () => {
   // 一个最小的合法 PNG 头部 + 填充。
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);

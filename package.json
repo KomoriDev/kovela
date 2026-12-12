@@ -11,6 +11,7 @@
     "build:plugin": "pnpm brand:build && python plugins/astrobox/package.py",
     "build:rank": "pnpm build:plugin",
     "prepare:rank": "node packages/kovela-rank/scripts/vendor.mjs ../billiard ../angrybirds ../watermelon && node scripts/prepare-rank.mjs",
+    "test:rank-games": "node scripts/prepare-rank.mjs --check && node --test scripts/test-rank-games.mjs",
     "build:vela": "pnpm prepare:vela && npm --prefix ../billiard run build && npm --prefix ../tank-turmoil run build && npm --prefix ../angrybirds run build && npm --prefix ../landlord run build",
     "brand:build": "node scripts/prepare-brand.mjs",
     "typecheck": "pnpm -r --if-present typecheck",

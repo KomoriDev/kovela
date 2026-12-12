@@ -1,5 +1,6 @@
 import { digest, HttpError, randomToken } from "./http";
 import { serveAvatar, updateAvatar } from "./rank-avatar";
+import { normalizeModel } from "../../../packages/kovela-rank/src/model.js";
 
 export const rankPrefix = "/api/kovela-rank/v1";
 const day = 86_400_000;
@@ -34,6 +35,12 @@ const games = [
 type Game = (typeof games)[number];
 type Body = Record<string, unknown>;
 type Player = { id: string; name: string; hidden: number; avatar_hash: string | null };
+type SignedIn = Player & { can_manage: number };
+
+function requireManager(player: SignedIn) {
+  if (!player.can_manage)
+    throw new HttpError(403, "MANAGEMENT_REQUIRED", "请使用原管理终端，或在排行榜设置中恢复管理凭据。");
+}
 
 function publicPlayer(player: Player, origin: string) {
   const { id, name, hidden, avatar_hash: hash } = player;
@@ -59,17 +66,18 @@ export function buckets(ms: number) {
 }
 
 export async function pruneRank(db: D1Database) {
-  await db
-    .prepare(
+  await db.batch([
+    db.prepare(
       `DELETE FROM rank_receipts WHERE seq IN
     (SELECT seq FROM rank_receipts WHERE received_at < ? ORDER BY received_at LIMIT 500)`,
-    )
-    .bind(Date.now() - 31 * day)
-    .run();
+    ).bind(Date.now() - 31 * day),
+    db.prepare(`DELETE FROM rank_sessions WHERE rowid IN
+      (SELECT rowid FROM rank_sessions WHERE expires_at<=? ORDER BY expires_at LIMIT 500)`).bind(Date.now()),
+  ]);
 }
 
 async function session(db: D1Database, body: Body, origin: string) {
-  const { profile, ownerKey } = body;
+  const { profile, ownerKey, terminalId } = body;
   if (
     !object(profile) ||
     typeof profile.name !== "string" ||
@@ -80,7 +88,8 @@ async function session(db: D1Database, body: Body, origin: string) {
     !profile.source.trim() ||
     profile.source.length > 64 ||
     typeof ownerKey !== "string" ||
-    !/^[a-f0-9]{64}$/.test(ownerKey)
+    !/^[a-f0-9]{64}$/.test(ownerKey) ||
+    (terminalId !== undefined && (typeof terminalId !== "string" || !/^[a-f0-9]{64}$/.test(terminalId)))
   )
     bad();
   const name = Array.from(
@@ -91,24 +100,44 @@ async function session(db: D1Database, body: Body, origin: string) {
     .slice(0, 16)
     .join("");
   if (!name) bad();
-  // AstroBox provides no signed proof. A public account id alone must never grant write access.
-  const owner = await digest(
-    JSON.stringify([profile.source, profile.id, ownerKey]),
-  );
+  // Account details are claimed, not authenticated. They identify a public
+  // leaderboard slot only. Neither a host id nor a nickname grants management.
+  const account = await digest(JSON.stringify(["kovela-rank/account/v1", profile.source, profile.id]));
+  const owner = await digest(JSON.stringify([profile.source, profile.id, ownerKey]));
+  // Include the owner proof so another installation cannot revoke a session by
+  // guessing its public terminal id. Old clients use their original owner hash.
+  const terminal = terminalId ? await digest(JSON.stringify([owner, terminalId])) : owner;
   const token = randomToken();
   const tokenHash = await digest(token);
   const expiresAt = Date.now() + 30 * day;
-  const player = await db
-    .prepare(
-      `INSERT INTO rank_players(id,owner_hash,name,token_hash,expires_at)
-    VALUES(?,?,?,?,?) ON CONFLICT(owner_hash) DO UPDATE SET name=excluded.name,
-    token_hash=excluded.token_hash, expires_at=excluded.expires_at RETURNING id,name,hidden,avatar_hash`,
-    )
-    .bind(crypto.randomUUID(), owner, name, tokenHash, expiresAt)
-    .first<Player>();
+  // D1 serializes the claim and the session insert in a single transaction.
+  // A second terminal may compete and see `me`, but cannot replace the first
+  // terminal's name, avatar, privacy settings or private game progress.
+  const [, , , linked] = await db.batch<SignedIn>([
+    db.prepare(`UPDATE rank_players SET account_hash=? WHERE owner_hash=? AND account_hash IS NULL
+        AND NOT EXISTS (SELECT 1 FROM rank_players WHERE account_hash=?)`)
+      .bind(account, owner, account),
+    db.prepare(`INSERT INTO rank_players(id,account_hash,owner_hash,name,token_hash,expires_at)
+        VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+      .bind(crypto.randomUUID(), account, owner, name, tokenHash, expiresAt),
+    db.prepare(`UPDATE rank_players SET name=?,token_hash=?,expires_at=?
+        WHERE account_hash=? AND owner_hash=? AND token_hash<>?`)
+      .bind(name, tokenHash, expiresAt, account, owner, tokenHash),
+    db.prepare(`SELECT id,name,hidden,avatar_hash,owner_hash=? AS can_manage FROM rank_players WHERE account_hash=?`)
+      .bind(owner, account),
+    db.prepare(`INSERT INTO rank_sessions(player,terminal_hash,token_hash,expires_at,can_manage)
+        SELECT id,?,?,?,owner_hash=? FROM rank_players WHERE account_hash=?
+        ON CONFLICT(player,terminal_hash) DO UPDATE SET token_hash=excluded.token_hash,
+          expires_at=excluded.expires_at,can_manage=excluded.can_manage`)
+      .bind(terminal, tokenHash, expiresAt, owner, account),
+  ]);
+  const player = linked.results[0];
   if (!player) throw new HttpError(503, "SERVICE_UNAVAILABLE", "无法创建排行榜会话。");
-  await updateAvatar(db, player, tokenHash, profile.avatarJpeg);
-  return { token, expiresAt, player: publicPlayer(player, origin), trust: "claimed" };
+  if (player.can_manage) await updateAvatar(db, player, tokenHash, profile.avatarJpeg);
+  return {
+    token, expiresAt, player: publicPlayer(player, origin), trust: "claimed",
+    canManage: !!player.can_manage, hidden: !!player.hidden,
+  };
 }
 
 async function authenticate(db: D1Database, request: Request) {
@@ -118,10 +147,11 @@ async function authenticate(db: D1Database, request: Request) {
   if (!token) loginRequired();
   const player = await db
     .prepare(
-      "SELECT id,name,hidden,avatar_hash FROM rank_players WHERE token_hash=? AND expires_at>?",
+      `SELECT p.id,p.name,p.hidden,p.avatar_hash,s.can_manage FROM rank_sessions s
+       JOIN rank_players p ON p.id=s.player WHERE s.token_hash=? AND s.expires_at>?`,
     )
     .bind(await digest(token), Date.now())
-    .first<Player>();
+    .first<SignedIn>();
   return player ?? loginRequired();
 }
 
@@ -188,16 +218,44 @@ function personalBest(
   board: string,
   period: string,
   bucket: number,
+  deviceModel: string,
 ) {
+  const table = deviceModel ? "rank_model_bests" : "rank_bests";
   return db
     .prepare(
       `SELECT b.value, b.achieved_at AS achievedAt, CASE WHEN b.hidden=0 THEN
-    (SELECT 1+count(*) FROM rank_bests r WHERE r.game=b.game AND r.board=b.board
+    (SELECT 1+count(*) FROM ${table} r WHERE r.game=b.game AND r.board=b.board
+      ${deviceModel ? "AND r.device_model=b.device_model" : ""}
       AND r.period=b.period AND r.bucket=b.bucket AND r.hidden=0 AND r.value>=b.value
       AND (r.value>b.value OR r.seq<b.seq)) END AS rank
-    FROM rank_bests b WHERE b.player=? AND b.game=? AND b.board=? AND b.period=? AND b.bucket=?`,
+    FROM ${table} b WHERE b.player=? AND b.game=? AND b.board=? AND b.period=? AND b.bucket=?
+      ${deviceModel ? "AND b.device_model=?" : ""}`,
     )
-    .bind(player, game, board, period, bucket);
+    .bind(player, game, board, period, bucket, ...(deviceModel ? [deviceModel] : []));
+}
+
+// Both leaderboards use the exact same receipt sequence and per-period winner.
+// In particular, a duplicate must not enter a different model or a new bucket.
+function writeBests(db: D1Database, byModel: boolean) {
+  const table = byModel ? "rank_model_bests" : "rank_bests";
+  const partition = byModel ? "board, model COLLATE NOCASE" : "board";
+  return db.prepare(`WITH fresh AS (
+    SELECT r.seq, json_extract(s.value,'$.board') AS board, json_extract(s.value,'$.value') AS score,
+      json_extract(s.value,'$.at') AS at, json_extract(s.value,'$.deviceModel') AS model, p.hidden
+    FROM json_each(?) s CROSS JOIN rank_receipts r JOIN rank_players p ON p.id=r.player
+    WHERE r.player=? AND r.game=? AND r.client_id=json_extract(s.value,'$.clientId') AND r.batch=?
+  ), winners AS (
+    SELECT *,row_number() OVER (PARTITION BY ${partition} ORDER BY score DESC,seq) AS n
+    FROM fresh ${byModel ? "WHERE model<>''" : ""}
+  )
+  INSERT INTO ${table}(player,game,board,period,bucket,value,achieved_at,seq,hidden,device_model)
+    SELECT ?,?,w.board,t.key,t.value,w.score,w.at,w.seq,w.hidden,w.model
+    FROM winners w CROSS JOIN json_each(?) t WHERE n=1
+    ON CONFLICT(player,game,board,period${byModel ? ",device_model" : ""})
+    DO UPDATE SET bucket=excluded.bucket,value=excluded.value,achieved_at=excluded.achieved_at,
+      seq=excluded.seq,device_model=excluded.device_model
+    WHERE excluded.bucket>${table}.bucket OR
+      (excluded.bucket=${table}.bucket AND excluded.value>${table}.value)`);
 }
 
 async function submit(
@@ -214,6 +272,7 @@ async function submit(
     board: string;
     value: number;
     at: number;
+    deviceModel: string;
   }[] = [];
   const results = scores.map((score: unknown) => {
     if (
@@ -230,6 +289,8 @@ async function submit(
     });
     const def = game.boards.find((b) => b.id === board);
     if (!def) return reject("UNKNOWN_BOARD");
+    const deviceModel = normalizeModel(score.deviceModel);
+    if (deviceModel === null) return reject("INVALID_DEVICE_MODEL");
     if (!integer(value) || !integer(achievedAt)) return reject("INVALID_VALUE");
     if (
       value < def.limits.min ||
@@ -243,6 +304,7 @@ async function submit(
       clientId,
       board: def.id,
       value,
+      deviceModel,
       at: achievedAt > now + 300000 ? now : achievedAt,
     });
     return { clientId, status: "pending" };
@@ -253,8 +315,12 @@ async function submit(
   // A retry after midnight cannot accidentally re-enter yesterday's score into today's board.
   const batch = crypto.randomUUID();
   const payload = JSON.stringify(valid);
-  const boards = [...new Set(valid.map((s) => s.board))];
-  const [receipts, , ...bests] = await db.batch<Record<string, unknown>>([
+  // One personal-rank count per distinct (board, model) in the batch.
+  const scopeKey = (s: (typeof valid)[number]) => `${s.board}/${s.deviceModel.toLowerCase()}`;
+  const scopes = [...new Map(valid.map((s) => [scopeKey(s), s])).values()];
+  const writes = [writeBests(db, false)];
+  if (valid.some((s) => s.deviceModel)) writes.push(writeBests(db, true));
+  const [receipts, ...responses] = await db.batch<Record<string, unknown>>([
     db
       .prepare(
         `INSERT INTO rank_receipts(player,game,client_id,batch,received_at)
@@ -262,44 +328,38 @@ async function submit(
       ON CONFLICT(player,game,client_id) DO NOTHING RETURNING client_id`,
       )
       .bind(player, game.id, batch, now, payload),
-    db
-      .prepare(
-        `WITH fresh AS (
-      SELECT r.seq, json_extract(s.value,'$.board') AS board, json_extract(s.value,'$.value') AS score,
-        json_extract(s.value,'$.at') AS at, p.hidden
-      FROM json_each(?) s CROSS JOIN rank_receipts r JOIN rank_players p ON p.id=r.player
-      WHERE r.player=? AND r.game=? AND r.client_id=json_extract(s.value,'$.clientId') AND r.batch=?
-    ), winners AS (SELECT *,row_number() OVER (PARTITION BY board ORDER BY score DESC,seq) AS n FROM fresh)
-    INSERT INTO rank_bests(player,game,board,period,bucket,value,achieved_at,seq,hidden)
-      SELECT ?,?,w.board,t.key,t.value,w.score,w.at,w.seq,w.hidden FROM winners w CROSS JOIN json_each(?) t WHERE n=1
-      ON CONFLICT(player,game,board,period) DO UPDATE SET bucket=excluded.bucket,
-        value=excluded.value, achieved_at=excluded.achieved_at,seq=excluded.seq
-      WHERE excluded.bucket>rank_bests.bucket OR
-        (excluded.bucket=rank_bests.bucket AND excluded.value>rank_bests.value)`,
-      )
-      .bind(
-        payload,
-        player,
-        game.id,
-        batch,
-        player,
-        game.id,
-        JSON.stringify(buckets(now)),
-      ),
-    ...boards.map((board) =>
-      personalBest(db, player, game.id, board, "all", 0),
+    ...writes.map((stmt) =>
+      stmt.bind(payload, player, game.id, batch, player, game.id, JSON.stringify(buckets(now))),
+    ),
+    ...scopes.map(({ board, deviceModel }) =>
+      personalBest(db, player, game.id, board, "all", 0, deviceModel),
     ),
   ]);
+  const bests = new Map(scopes.map((scope, i) => [scopeKey(scope), responses[writes.length + i].results[0]]));
   const accepted = new Set(receipts.results.map((row) => row.client_id));
   return {
     results: results.map((item) => {
       if (item.status !== "pending") return item;
       if (!accepted.has(item.clientId)) return { ...item, status: "duplicate" };
       const score = valid.find((s) => s.clientId === item.clientId)!;
-      const mine = bests[boards.indexOf(score.board)].results[0];
+      const mine = bests.get(scopeKey(score))!;
       return { ...item, status: "accepted", best: mine.value, rank: mine.rank };
     }),
   };
+}
+
+// Seek past the entire previous NOCASE group rather than scanning every player's
+// row for DISTINCT. The first row is the highest public all-time score per model.
+function modelDirectory(db: D1Database, game: string, board: string) {
+  const visible = `game=? AND board=? AND period='all' AND bucket=0 AND hidden=0`;
+  const order = `ORDER BY device_model, value DESC, seq LIMIT 1`;
+  return db.prepare(`WITH RECURSIVE models(name) AS (
+    SELECT (SELECT device_model FROM rank_model_bests WHERE ${visible} ${order})
+    UNION ALL
+    SELECT (SELECT device_model FROM rank_model_bests WHERE ${visible} AND device_model>models.name ${order})
+    FROM models WHERE name IS NOT NULL
+  ) SELECT name AS deviceModel FROM models WHERE name IS NOT NULL`)
+    .bind(game, board, game, board);
 }
 
 async function entries(
@@ -315,7 +375,10 @@ async function entries(
   const period = query.get("period") ?? "all";
   const limit = Number(query.get("limit") ?? 20);
   const around = query.get("around") === "true";
+  const deviceModel = normalizeModel(query.get("deviceModel") ?? "", true);
+  const includeModels = query.get("includeModels") === "1";
   if (
+    deviceModel === null ||
     !board.periods.includes(period) ||
     !integer(limit) ||
     limit < 1 ||
@@ -327,26 +390,28 @@ async function entries(
     period as keyof ReturnType<typeof buckets>
   ];
   const mine = player
-    ? await personalBest(db, player, game.id, id, period, bucket).first<Mine>()
+    ? await personalBest(db, player, game.id, id, period, bucket, deviceModel).first<Mine>()
     : null;
   const me = mine?.rank ? mine : null;
   const offset = around
     ? Math.max(0, (me?.rank ?? 1) - 1 - Math.floor(limit / 2))
     : Number(query.get("cursor") ?? 0);
   if (!integer(offset) || offset < 0) bad();
-  const scope =
-    "b.game=? AND b.board=? AND b.period=? AND b.bucket=? AND b.hidden=0";
-  const params = [game.id, id, period, bucket];
-  const [count, page] = await db.batch<Player & { total: number; value: number; achievedAt: number }>([
+  const table = deviceModel ? "rank_model_bests" : "rank_bests";
+  const scope = "b.game=? AND b.board=? AND b.period=? AND b.bucket=? AND b.hidden=0" +
+    (deviceModel ? " AND b.device_model=?" : "");
+  const params = [game.id, id, period, bucket, ...(deviceModel ? [deviceModel] : [])];
+  const [count, page, models] = await db.batch<Player & { total: number; value: number; achievedAt: number; deviceModel: string }>([
     db
-      .prepare(`SELECT count(*) AS total FROM rank_bests b WHERE ${scope}`)
+      .prepare(`SELECT count(*) AS total FROM ${table} b WHERE ${scope}`)
       .bind(...params),
     db
       .prepare(
-        `SELECT p.id,p.name,p.hidden,p.avatar_hash,b.value,b.achieved_at AS achievedAt FROM rank_bests b
+        `SELECT p.id,p.name,p.hidden,p.avatar_hash,b.value,b.achieved_at AS achievedAt,b.device_model AS deviceModel FROM ${table} b
       JOIN rank_players p ON p.id=b.player WHERE ${scope} ORDER BY b.value DESC,b.seq LIMIT ? OFFSET ?`,
       )
       .bind(...params, limit, offset),
+    ...(includeModels ? [modelDirectory(db, game.id, id)] : []),
   ]);
   const total = Number(count.results[0].total);
   const entries = page.results.map((r, i) => ({
@@ -354,11 +419,14 @@ async function entries(
     player: publicPlayer(r, url.origin),
     value: r.value,
     achievedAt: r.achievedAt,
+    deviceModel: r.deviceModel,
     me: r.id === player,
   }));
   return {
     board,
     period,
+    deviceModel,
+    deviceModels: models?.results.map((row) => row.deviceModel),
     total,
     entries,
     me,
@@ -387,8 +455,22 @@ export async function rankRequest(
   }
   if (method === "POST" && path === "/sessions")
     return json(await session(db, body, url.origin), 201);
+  // Check a scoped backup before the plugin saves it. Verification alone must
+  // not promote the current session, create a player, or change their profile.
+  if (method === "POST" && path === "/players/me/verify-key") {
+    const player = await authenticate(db, request);
+    const { source, id, ownerKey } = body;
+    if (typeof source !== "string" || typeof id !== "string" ||
+        typeof ownerKey !== "string" || !/^[a-f0-9]{64}$/.test(ownerKey)) bad();
+    const proof = await digest(JSON.stringify([source, id, ownerKey]));
+    const found = await db.prepare("SELECT 1 FROM rank_players WHERE id=? AND owner_hash=?")
+      .bind(player.id, proof).first();
+    if (!found) throw new HttpError(403, "INVALID_BACKUP", "管理凭据不匹配。");
+    return new Response(null, { status: 204, headers });
+  }
   if (path === "/players/me") {
     const player = await authenticate(db, request);
+    requireManager(player);
     if (method === "GET") return json({ ...publicPlayer(player, url.origin), hidden: !!player.hidden });
     if (method === "DELETE") {
       await db
@@ -407,6 +489,11 @@ export async function rankRequest(
         db
           .prepare(
             "UPDATE rank_bests SET hidden=? WHERE player=? AND hidden<>?",
+          )
+          .bind(hidden, player.id, hidden),
+        db
+          .prepare(
+            "UPDATE rank_model_bests SET hidden=? WHERE player=? AND hidden<>?",
           )
           .bind(hidden, player.id, hidden),
       ]);
@@ -430,10 +517,13 @@ export async function rankRequest(
     }
     if (method === "POST" && route === "/scores:batch") {
       const player = await authenticate(db, request);
+      // A hidden player's private best must not leak through a score receipt.
+      if (player.hidden) requireManager(player);
       return json(await submit(db, player.id, game, body.scores));
     }
     if ((method === "PUT" || method === "GET") && route === "/progress/me") {
       const player = await authenticate(db, request);
+      requireManager(player);
       return progress(
         db,
         player.id,

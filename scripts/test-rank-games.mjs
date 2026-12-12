@@ -1,0 +1,196 @@
+// Requires the three sibling Vela projects. Run after prepare:rank, not in standalone CI.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+
+const fixtures = new Map();
+async function bundle(game) {
+  const src = new URL(`../../${game}/src/`, import.meta.url);
+  const ux = await readFile(new URL("pages/rank/rank.ux", src), "utf8");
+  const script = ux.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const store = game === "angrybirds" ? "./game/store.js" : "./settings.js";
+  const result = await build({
+    stdin: {
+      contents: `export {default as rank} from "./rank.js";
+        export {default as store} from "${store}";\n${script}`,
+      resolveDir: fileURLToPath(src),
+    },
+    bundle: true, write: false, format: "cjs", external: ["@system.*"],
+  });
+  return result.outputFiles[0].text;
+}
+
+async function open(game, data, { offline, score, preload = true, boardFailure, holdBoard, status = "accepted", model = "  Band  10 " } = {}) {
+  if (!fixtures.has(game)) fixtures.set(game, bundle(game));
+  const sent = [];
+  const connection = {
+    send({ data, success }) {
+      sent.push(data);
+      success();
+      if (data.type === "board") {
+        if (holdBoard) return;
+        const board = boardFailure ? { type: "error", code: "SERVER_UNREACHABLE", message: "读取失败" }
+          : { type: "board-result", deviceModel: data.deviceModel, total: data.deviceModel ? 1 : 20, entries: [{r: 1, n: "星野", s: 12, me: 1}], me: {r: 1, s: 12} };
+        connection.onmessage({ data: { ar: 1, id: data.id, ...board } });
+        return;
+      }
+      const results = data.scores.map(({ cid }) => ({ cid, status }));
+      const reply = offline
+        ? { type: "error", code: "SERVER_UNREACHABLE", message: "连接失败" }
+        : { type: "sync-result", results };
+      connection.onmessage({ data: { ar: 1, id: data.id, ...reply } });
+    },
+  };
+  const storage = {
+    get({ key, default: fallback, success }) { queueMicrotask(() => success(data.get(key) ?? fallback)); },
+    set({ key, value, success }) { data.set(key, value); success?.(); },
+  };
+  const device = { getInfo({success, fail}) {
+    if (model === null) return fail();
+    success({model, deviceId: "NOT_FOR_UPLOAD", serial: "NOT_FOR_UPLOAD", brand: "TestBrand"});
+  } };
+  const system = { "@system.device": device, "@system.storage": storage, "@system.interconnect": { instance: () => connection } };
+  const module = {};
+  runInNewContext(await fixtures.get(game), {
+    module, console, setTimeout, clearTimeout, require: (id) => system[id] ?? {},
+  });
+  const { rank, store, default: page } = module.exports;
+  Object.assign(page, page.private, { $app: { $def: { rank, store, settings: store } } });
+  if (preload === "loading") store.load();
+  else if (game !== "billiard" && preload) await new Promise(resolve => store.load(resolve));
+  if (score) rank.record(score);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  page.onShow();
+  await flush();
+  assert.equal(page.busy, false);
+  assert.equal(sent.length, 0);
+  return { page, store, sent, connection, async sync() { page.syncScores(); await flush(); },
+    async toggle() { page.toggleScope(); await flush(); } };
+}
+
+const oldBirds = () => new Map([["angrybirds-save-v1", JSON.stringify({ stars: [3, 2, 1], best: [5400, 4200, 2700] })]]);
+test("old level stars are summed before manual upload, even on a cold start", async () => {
+  for (const preload of [true, false]) {
+    const data = oldBirds();
+    const { page, store, sent, sync } = await open("angrybirds", data, { preload });
+    if (preload) assert.equal(store.totalStars(), 6);
+    await sync();
+    assert.equal(sent[0]?.type, "sync", page.status);
+    assert.equal(sent[0].scores[0].value, 6);
+    assert.equal(page.best, "6 星");
+    const next = await open("angrybirds", data);
+    await next.sync();
+    assert.equal(next.sent.length, 0);
+  }
+});
+
+test("opening the bird board while the main page is reading its save completes", async () => {
+  const { page, sent, sync } = await open("angrybirds", oldBirds(), { preload: "loading" });
+  await sync();
+  assert.equal(sent[0]?.scores[0].value, 6, page.status);
+});
+
+test("old watermelon best is queued even without playing a new game", async () => {
+  const { sent, sync } = await open("watermelon", new Map([["watermelon_best_v1", "5210"]]));
+  await sync();
+  assert.equal(sent[0].scores[0].value, 5210);
+});
+
+test("old match results never count as solo snooker clearances", async () => {
+  const games = ["pvp", "ai", "online"].map(mode => ({ mode, rules: "snooker", scores: [120, 10] }));
+  const data = new Map([["billiard_records_v1", JSON.stringify(games)]]);
+  const { page, sent, sync } = await open("billiard", data);
+  await sync();
+  assert.equal(sent.length, 0);
+  assert.match(page.status, /单人斯诺克/);
+});
+
+for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds", "stars", 120], ["watermelon", "classic", 8476]]) {
+  test(`${game}: new best survives failed sync, retry, restart and duplicate taps`, async () => {
+    const data = game === "angrybirds" ? oldBirds() : new Map();
+    const first = await open(game, data, { offline: true, score });
+    await first.sync();
+    assert.equal(first.page.pending, 1);
+    const retry = await open(game, data);
+    await retry.sync();
+    assert.equal(retry.sent[0].game, "com.komoridev." + game);
+    const [item] = retry.sent[0].scores;
+    assert.equal(item.cid, first.sent[0].scores[0].cid);
+    assert.equal(item.value, score);
+    assert.equal(item.board, board);
+    await retry.sync();
+    assert.deepEqual(retry.sent.map(x => x.type), ["sync", "board"]);
+    assert.equal(retry.sent[1].board, board);
+    assert.equal(retry.sent[0].deviceModel, "Band 10");
+    assert.equal(retry.sent[1].deviceModel, "Band 10");
+    assert.doesNotMatch(JSON.stringify(retry.sent), /NOT_FOR_UPLOAD|TestBrand/);
+    assert.match(retry.page.heading, /同型号/);
+    assert.equal(retry.page.rows[0].name, "星野");
+    assert.match(retry.page.mine, /第 1 名/);
+    assert.equal(retry.page.pending, 0);
+    assert.match(retry.page.status, /没有新成绩/);
+  });
+  test(`${game}: browsing all models does not change the score's source`, async () => {
+    const data = new Map();
+    const run = await open(game, data, {score});
+    await run.toggle();
+    assert.equal(run.sent[0].deviceModel, undefined);
+    await run.sync();
+    assert.equal(run.sent[1].deviceModel, "Band 10");
+    assert.equal(run.sent[2].deviceModel, undefined);
+    assert.match(run.page.heading, /全部型号.*20/);
+    await run.toggle();
+    assert.match(run.page.heading, /同型号.*1/);
+    const reopened = await open(game, data);
+    assert.match(reopened.page.heading, /上次同型号.*1/);
+    const switched = await open(game, data, {model: "Watch 5"});
+    assert.equal(switched.page.rows.length, 0);
+    assert.equal(switched.page.mine, "暂无缓存");
+  });
+  test(`${game}: an empty save never creates a score`, async () => {
+    const { page, sent, sync } = await open(game, new Map());
+    await sync();
+    assert.equal(sent.length, 0);
+    assert.equal(page.pending, 0);
+    assert.match(page.status, /单人斯诺克|通关|结束一局/);
+  });
+}
+
+test("unknown, missing and invalid models gracefully use the global board", async () => {
+  for (const model of [null, "unknown", "未知设备", "N/A", "", "x".repeat(65), "a\\nb"]) {
+    const run = await open("watermelon", new Map(), {model, score: 12});
+    await run.sync();
+    assert.ok(run.sent.every(message => !message.deviceModel));
+    assert.match(run.page.heading, /全部型号/);
+    assert.match(run.page.scopeAction, /未识别/);
+  }
+});
+
+test("a failed refresh after upload keeps the saved score and cached board", async () => {
+  const data = oldBirds();
+  const first = await open("angrybirds", data);
+  await first.sync();
+  const second = await open("angrybirds", data, {score: 7, boardFailure: true});
+  await second.sync();
+  assert.equal(second.page.pending, 0);
+  assert.equal(second.page.rows[0].name, "星野");
+  assert.match(second.page.status, /已同步.*刷新失败/);
+  assert.equal(second.page.busy, false);
+});
+
+test("leaving during refresh releases the connection, and rejected scores do not fetch a board", async () => {
+  const held = await open("angrybirds", oldBirds(), {holdBoard: true, status: "duplicate"});
+  await held.sync();
+  held.page.onHide();
+  assert.deepEqual(held.sent.map(x => x.type), ["sync", "board"]);
+  assert.equal(held.connection.onmessage, null);
+  assert.equal(held.page.pending, 0);
+  for (const status of ["rejected", "retry"]) {
+    const failed = await open("angrybirds", oldBirds(), {status});
+    await failed.sync();
+    assert.deepEqual(failed.sent.map(x => x.type), ["sync"]);
+  }
+});

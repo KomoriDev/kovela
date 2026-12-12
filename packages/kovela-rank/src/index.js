@@ -398,13 +398,14 @@ export function createKovelaRank(options) {
     return false;
   }
 
-  function batchMessage(progressPart, attempted) {
+  function batchMessage(progressPart, attempted, deviceModel) {
     const fresh = queue.filter(function (item) {
       return !attempted[item.cid];
     });
     let count = Math.min(batchSize, fresh.length);
     for (;;) {
       const body = { scores: fresh.slice(0, count) };
+      if (deviceModel) body.deviceModel = deviceModel;
       if (progressPart) body.progress = progressPart;
       const size = utf8Length(JSON.stringify(body)) + 160;
       if (size <= MAX_MESSAGE_BYTES || count === 0) return body;
@@ -412,7 +413,7 @@ export function createKovelaRank(options) {
     }
   }
 
-  function syncOnce() {
+  function syncOnce(deviceModel) {
     const report = {
       accepted: 0,
       duplicate: 0,
@@ -430,7 +431,7 @@ export function createKovelaRank(options) {
     function step() {
       const progressPart = progressAllowed ? progressSection(true) : null;
       progressAllowed = false;
-      const body = batchMessage(progressPart, attempted);
+      const body = batchMessage(progressPart, attempted, deviceModel);
       if (round > 0 && body.scores.length === 0 && !progressPart) return finish();
       round += 1;
       return request("sync", body).then(function (reply) {
@@ -495,10 +496,10 @@ export function createKovelaRank(options) {
     return step();
   }
 
-  function sync() {
+  function sync(opts) {
     if (!syncing) {
       syncing = ready()
-        .then(syncOnce)
+        .then(function () { return syncOnce(opts && opts.deviceModel); })
         .then(
           function (report) {
             syncing = null;
@@ -544,11 +545,21 @@ export function createKovelaRank(options) {
     return {
       board: board,
       period: period,
+      deviceModel: typeof reply.deviceModel === "string" ? reply.deviceModel : "",
       total: typeof reply.total === "number" ? reply.total : entries.length,
       entries: entries,
       me: me,
       updatedAt: Date.now(),
     };
+  }
+
+  // 一个全榜和一个同型号缓存，不把型号字符串放入存储键。
+  function boardKey(board, period, model) {
+    return KEY + "board." + board + "." + (period || "all") + (model ? ".model" : "");
+  }
+
+  function matchesModel(value, model) {
+    return String(value.deviceModel || "").toLowerCase() === String(model || "").toLowerCase();
   }
 
   function leaderboard(board, opts) {
@@ -566,6 +577,7 @@ export function createKovelaRank(options) {
         return request("board", {
           board: board,
           period: period,
+          deviceModel: opts.deviceModel || undefined,
           limit: limit,
           around: opts.around === true,
           avatars: !!avatars,
@@ -574,7 +586,10 @@ export function createKovelaRank(options) {
       })
       .then(function (reply) {
         const result = normalizeBoard(reply, board, period);
-        store.set(KEY + "board." + board + "." + period, result);
+        if (!matchesModel(result, opts.deviceModel)) {
+          throw rankError("MODEL_UNSUPPORTED", "未能获取同型号榜，请更新 Kovela 或切换全部型号");
+        }
+        store.set(boardKey(board, period, opts.deviceModel), result);
         if (avatars && typeof reply.avatars === "number" && reply.avatars > 0) {
           avatars.sweep();
           const id = reply.id;
@@ -619,13 +634,13 @@ export function createKovelaRank(options) {
     );
   }
 
-  function cachedLeaderboard(board, period) {
+  function cachedLeaderboard(board, period, deviceModel) {
     return ready()
       .then(function () {
-        return store.get(KEY + "board." + board + "." + (period || "all"));
+        return store.get(boardKey(board, period, deviceModel));
       })
       .then(function (value) {
-        return isPlainObject(value) && Array.isArray(value.entries) ? decorate(value) : null;
+        return isPlainObject(value) && Array.isArray(value.entries) && matchesModel(value, deviceModel) ? decorate(value) : null;
       });
   }
 

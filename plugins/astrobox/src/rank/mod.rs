@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod api;
 mod avatar;
+mod management;
 mod format;
 mod local;
 mod net;
@@ -27,8 +28,6 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// 账号资料缓存多久。`account.get-current` 每次都会向服务器实时查询绑定，单项最多 10 秒。
-const PROFILE_TTL_MS: u64 = 10 * 60 * 1000;
 /// 一次看榜最多给手环发几张新头像。
 const MAX_AVATARS_PER_BOARD: usize = 10;
 const MAX_AVATAR_BYTES: usize = 8 * 1024;
@@ -38,6 +37,7 @@ const ACTIVITY_LINES: usize = 6;
 const TIMER_REFRESH: &str = "refresh";
 const TIMER_BOARD: &str = "board";
 const TIMER_PROFILE: &str = "profile";
+const TIMER_REMOVE_AVATAR: &str = "remove-avatar";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -62,7 +62,6 @@ pub struct State {
     routes: Vec<Route>,
     pub devices: Vec<(String, String)>,
     pub profile: Option<Profile>,
-    profile_at: u64,
     avatars: BTreeMap<String, Vec<u8>>,
     portraits: avatar::Portraits,
     board_version: u64,
@@ -295,35 +294,48 @@ fn profile_from(host: account::Profile) -> Profile {
 }
 
 /// 当前登录的 AstroBox 账号。首次调用会弹出授权提示。
-async fn current_profile(ctx: Option<&Ctx>, force: bool) -> Result<Profile, Refusal> {
-    let cached = with(|s| {
-        s.profile.clone().filter(|_| !force && now_ms().saturating_sub(s.profile_at) < PROFILE_TTL_MS)
-    });
-    if let Some(profile) = cached {
-        return Ok(profile);
-    }
+async fn current_profile(ctx: Option<&Ctx>) -> Result<Profile, Refusal> {
     if let Some(ctx) = ctx {
         reply(&ctx.game, protocol::wait(&ctx.id, "AUTHORIZING")).await;
     }
     match account::get_current().await {
         Ok(Some(host)) => {
             let profile = profile_from(host);
-            with(|s| {
+            let accepted = with(|s| {
+                if !s.settings.accept_account(&profile.source, &profile.id) {
+                    s.board = None;
+                    s.activity.clear();
+                    s.profile = None;
+                    s.portraits.clear();
+                    return false;
+                }
                 s.profile = Some(profile.clone());
-                s.profile_at = now_ms();
+                true
             });
+            if !accepted {
+                save_settings();
+                render();
+                return Err(Refusal::new("CONSENT_REQUIRED", "账号已切换，请在 Kovela 中重新开启排行榜"));
+            }
             Ok(profile)
         }
         Ok(None) => {
             with(|s| s.profile = None);
             Err(Refusal::new("NOT_SIGNED_IN", "请先在 AstroBox 中登录账号"))
         }
-        Err(reason) => Err(Refusal::new("PERMISSION_DENIED", format!("无法读取 AstroBox 账号：{}", reason.chars().take(60).collect::<String>()))),
+        Err(reason) => {
+            with(|s| s.profile = None);
+            Err(Refusal::new("PERMISSION_DENIED", format!("无法读取 AstroBox 账号：{}", reason.chars().take(60).collect::<String>())))
+        }
     }
 }
 
 /// 拿一个可用的会话；没有就用账号资料新建。
 async fn session(ctx: Option<&Ctx>, force_new: bool) -> Result<SavedSession, Refusal> {
+    open_session(ctx, force_new, false).await
+}
+
+async fn open_session(ctx: Option<&Ctx>, force_new: bool, remove_avatar: bool) -> Result<SavedSession, Refusal> {
     if !with(|s| s.settings.consent) {
         if let Some(ctx) = ctx {
             with(|s| s.consent_asked_by = Some(ctx.game.clone()));
@@ -331,8 +343,11 @@ async fn session(ctx: Option<&Ctx>, force_new: bool) -> Result<SavedSession, Ref
         }
         return Err(Refusal::new("CONSENT_REQUIRED", "请先在 AstroBox 的 Kovela 插件的排行榜里同意公开昵称"));
     }
-    let profile = current_profile(ctx, false).await?;
-    let account = format!("{}:{}", profile.source, profile.id);
+    // 复用登录会话，但不能用缓存的账号猜测宿主当前是谁。
+    let service = backend();
+    let profile = current_profile(ctx).await?;
+    if service != backend() { return Err(Refusal::new("CONSENT_REQUIRED", "排行榜服务已切换，请重试")); }
+    let account = store::account_key(&profile.source, &profile.id);
     let saved = with(|s| {
         s.settings.session.clone().filter(|saved| {
             !force_new
@@ -346,18 +361,21 @@ async fn session(ctx: Option<&Ctx>, force_new: bool) -> Result<SavedSession, Ref
     }
     let backend = backend();
     let share_avatar = with(|s| s.settings.share_avatar);
-    let created = backend.session(&profile, share_avatar).await.map_err(|e| Refusal::api(&e))?;
-    if backend != crate::rank::backend() || !with(|s| s.settings.consent && s.settings.share_avatar == share_avatar) {
+    let created = backend.session(&profile, share_avatar, remove_avatar).await.map_err(|e| Refusal::api(&e))?;
+    if backend != crate::rank::backend() || !with(|s| s.settings.consent && s.settings.share_avatar == share_avatar
+        && s.profile.as_ref().is_some_and(|p| p.source == profile.source && p.id == profile.id)) {
         return Err(Refusal::new("CONSENT_REQUIRED", "排行榜设置已变更，请重试"));
     }
     let saved = with(|s| {
         let saved = SavedSession {
             server: s.settings.server.clone(),
             account,
+            can_manage: created.can_manage,
             token: created.token,
             expires_at: created.expires_at,
             player: created.player,
         };
+        s.settings.hidden = created.hidden;
         s.settings.session = Some(saved.clone());
         if let Some(board) = s.board.as_mut() {
             for entry in &mut board.entries {
@@ -491,7 +509,8 @@ async fn on_sync(message: &Message, scores: Vec<protocol::WatchScore>, progress:
         .collect();
 
     let progress_reply = match progress {
-        Some(section) => sync_progress(&saved.token, game, section).await,
+        Some(section) if saved.can_manage => sync_progress(&saved.token, game, section).await,
+        Some(_) => None,
         None => None,
     };
 
@@ -567,27 +586,27 @@ async fn fetch_avatar(hash: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+// 仅未开启排行榜时允许匿名看榜。账号读取失败不再被误报为「我还未上榜」。
+async fn read_board(ctx: Option<&Ctx>, game: &str, board: &str, period: &str, limit: u32, around: bool, model: &str) -> Result<Leaderboard, Refusal> {
+    let signed_in = with(|s| s.settings.consent);
+    let mut retry = false;
+    loop {
+        let token = if signed_in { Some(session(ctx, retry).await?.token) } else { None };
+        match backend().entries(token.as_deref(), game, board, period, limit, around, model, ctx.is_none()).await {
+            Err(e) if signed_in && e.status == 401 && !retry => retry = true,
+            Err(e) => return Err(Refusal::api(&e)),
+            Ok(result) => return Ok(result),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn on_board(message: &Message, board: &str, period: &str, limit: u32, around: bool, want_avatars: bool, have: &[String]) {
     let ctx = Ctx { id: message.id.clone(), game: message.game.clone() };
     let game = message.game.as_str();
-    // 看榜不强制登录：同意过才带上身份，好标出「我」。
-    let token = if with(|s| s.settings.consent) {
-        session(Some(&ctx), false).await.ok().map(|saved| saved.token)
-    } else {
-        None
-    };
-    let mut result = backend().entries(token.as_deref(), game, board, period, limit, around, &message.device_model, false).await;
-    if let (Err(error), Some(_)) = (&result, &token) {
-        if error.status == 401 {
-            let retry = session(Some(&ctx), true).await.ok().map(|saved| saved.token);
-            result = backend().entries(retry.as_deref(), game, board, period, limit, around, &message.device_model, false).await;
-        }
-    }
-    let leaderboard = match result {
+    let leaderboard = match read_board(Some(&ctx),game,board,period,limit,around,&message.device_model).await {
         Ok(leaderboard) => leaderboard,
-        Err(error) => {
-            let refusal = Refusal::api(&error);
+        Err(refusal) => {
             reply(game, protocol::error(&message.id, refusal.code, &refusal.message)).await;
             return;
         }
@@ -686,13 +705,7 @@ async fn load_board() {
     });
     let Some((game, board, period, model, version)) = target else { return };
     render();
-    let token = if with(|s| s.settings.consent) {
-        match session(None, false).await {
-            Ok(saved) => Some(saved.token),
-            Err(e) => { notify(e.message, Tone::Error); None }
-        }
-    } else { None };
-    let result = backend().entries(token.as_deref(), &game, &board, &period, 50, false, &model, true).await;
+    let result = read_board(None, &game, &board, &period, 50, false, &model).await;
     if with(|s| s.board_version != version) { return; }
     with(|s| {
         s.loading_board = false;
@@ -728,16 +741,17 @@ async fn load_board() {
     load_portraits();
 }
 
-async fn load_profile() {
+async fn load_profile(remove_avatar: bool) {
     if !with(|s| s.settings.consent) {
         return;
     }
-    with(|s| s.profile_at = 0);
-    match session(None, true).await {
+    match open_session(None, true, remove_avatar).await {
         Ok(saved) => {
-            if with(|s| s.settings.share_avatar && !s.settings.hidden) && saved.player.avatar.is_none() {
+            if !saved.can_manage {
+                notify("已关联同一账号的排行榜。管理资料请在设置中恢复凭据。", Tone::Info);
+            } else if with(|s| s.settings.share_avatar && !s.settings.hidden) && saved.player.avatar.is_none() {
                 notify("未获取到可用头像，仍可同步成绩", Tone::Info);
-            } else if !with(|s| s.settings.share_avatar) && saved.player.avatar.is_some() {
+            } else if remove_avatar && saved.player.avatar.is_some() {
                 notify("头像移除失败，请稍后重试", Tone::Error);
             } else {
                 notify("排行榜资料已同步", Tone::Success);
@@ -890,6 +904,7 @@ async fn on_click(id: &str) {
             notify("正在同步排行榜资料…", Tone::Info);
             schedule(TIMER_PROFILE, 1);
         }
+        "management-export" | "management-restore" => management::handle(id).await,
         "avatar-update" | "avatar-remove" if with(|s| s.settings.consent) => {
             with(|s| {
                 s.board_version += 1;
@@ -899,16 +914,21 @@ async fn on_click(id: &str) {
             });
             save_settings();
             notify("正在更新头像…", Tone::Info);
-            schedule(TIMER_PROFILE, 1);
+            schedule(if id == "avatar-remove" { TIMER_REMOVE_AVATAR } else { TIMER_PROFILE }, 1);
         }
         "consent-revoke" => {
             with(|s| {
                 s.settings.consent = false;
+                s.settings.consent_account = None;
                 s.settings.session = None;
                 s.profile = None;
+                s.board = None;
+                s.board_version += 1;
+                s.loading_board = false;
             });
             save_settings();
-            notify("已停止上传。已上传的成绩仍保留在服务端，可以用「删除我的数据」清除", Tone::Info);
+            notify("已停止本机上传，其他终端不受影响。已上传的成绩仍保留。", Tone::Info);
+            schedule(TIMER_BOARD, 1);
         }
         "settings-toggle" => {
             with(|s| {
@@ -928,6 +948,7 @@ async fn on_click(id: &str) {
                 s.loading_board = false;
                 s.portraits.clear();
                 s.settings.server = input;
+                s.settings.consent_account = None;
                 s.device_model.clear();
                 s.device_models.clear();
                 s.settings.session = None;
@@ -978,7 +999,8 @@ pub(super) async fn on_timer(body: &str) {
     match body {
         TIMER_REFRESH => refresh().await,
         TIMER_BOARD => load_board().await,
-        TIMER_PROFILE => load_profile().await,
+        TIMER_PROFILE => load_profile(false).await,
+        TIMER_REMOVE_AVATAR => load_profile(true).await,
         _ => {}
     }
 }
@@ -1003,7 +1025,6 @@ pub(super) fn visible() -> bool { with(|s| s.root.is_some()) }
 pub(super) fn open(root: String) {
     with(|s| {
         s.root = Some(root);
-        s.profile_at = 0;
     });
     render();
     schedule(TIMER_REFRESH, 1);

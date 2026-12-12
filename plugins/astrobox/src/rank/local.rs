@@ -189,6 +189,8 @@ impl LocalDb {
         player.avatar = profile.avatar.clone().filter(|url| url.starts_with("http"));
         Session {
             token: format!("{TOKEN_PREFIX}{}", player.id),
+            can_manage: true,
+            hidden: player.hidden,
             expires_at: u64::MAX / 2,
             player: Self::public(player),
         }

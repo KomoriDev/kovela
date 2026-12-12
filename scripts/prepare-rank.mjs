@@ -1,11 +1,21 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { angryBirdsPage } from "./rank-angrybirds.mjs";
 
 const games = {
-  billiard: { id: "snooker", title: "单人斯诺克清台", unit: "分", max: 147, accent: "#85e8b5" },
-  angrybirds: { id: "stars", title: "总星数", unit: "星", max: 120, accent: "#fad10a" },
-  watermelon: { id: "classic", title: "单局最高分", unit: "分", max: 9999999, accent: "#ff998c" },
+  billiard: {
+    id: "snooker", title: "单人斯诺克清台", unit: "分", max: 147, accent: "#85e8b5",
+    empty: "暂无单人斯诺克清台成绩",
+  },
+  angrybirds: {
+    id: "stars", title: "总星数", unit: "星", max: 120, accent: "#fad10a",
+    empty: "暂无通关星数", history: { module: "./game/store.js", read: "totalStars" },
+  },
+  watermelon: {
+    id: "classic", title: "单局最高分", unit: "分", max: 9999999, accent: "#ff998c",
+    empty: "请先结束一局游戏", history: { module: "./settings.js", read: "getBest" },
+  },
 };
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -32,15 +42,29 @@ for (const [name, board] of Object.entries(games)) {
     throw new Error("Unexpected package or missing rank route: " + name);
   }
   await generate(join(src, "rank.js"), service(manifest.package, board));
-  await generate(join(src, "pages/rank/rank.ux"), page(board));
+  const script = pageScript(board);
+  await generate(join(src, "pages/rank/rank.ux"), name === "angrybirds" ? angryBirdsPage(script) : page(board, script));
   console.log(`${manifest.package}: ${board.id} · ${board.title}`);
 }
 
 function service(game, board) {
+  const { history } = board;
+  const cached = history ? `cached(model) {
+    // 先等原游戏读档，避免并发读取。只补录排行榜从未记录过的更高成绩。
+    return new Promise(function (resolve) {
+      GameStore.load(function () { resolve() })
+    }).then(client.ready).then(function () {
+      const score = GameStore.${history.read}()
+      if (score > (client.best(board) || 0) && score <= ${board.max} && Math.floor(score) === score) {
+        return client.submit(board, score)
+      }
+    }).then(function () { return client.cachedLeaderboard(board, "all", model) })
+  }` : `cached(model) { return client.cachedLeaderboard(board, "all", model) }`;
   return `// ${banner}
 import storage from "@system.storage"
 import interconnect from "@system.interconnect"
-import {createKovelaRank, interconnectTransport} from "./kovela-rank/index.js"
+import {normalizeModel} from "./kovela-rank/model.js"
+${history ? `import GameStore from "${history.module}"\n` : ""}import {createKovelaRank, interconnectTransport} from "./kovela-rank/index.js"
 
 // 各页面独立打包；通过 $app.$def.rank 共享同一个本地队列和缓存。
 const board = "${board.id}"
@@ -72,11 +96,11 @@ function disconnect() {
 }
 
 // 只在手动操作时临时接入单例。非 ar 消息交回激活/换肤，结束后恢复原处理器。
-function request(upload) {
+function request(upload, deviceModel) {
   const active = interconnectTransport({interconnect})
   active.onMessage(receive)
   channel = active
-  const result = upload ? client.sync() : client.leaderboard(board, {limit: 10})
+  const result = upload ? client.sync({deviceModel}) : client.leaderboard(board, {limit: 10, deviceModel})
   function release() {
     if (channel === active) disconnect()
   }
@@ -86,15 +110,16 @@ function request(upload) {
 
 export default {
   record, request, disconnect,
+  normalizeModel,
   best() { return client.best(board) },
   pending: client.pending,
-  cached() { return client.cachedLeaderboard(board) },
+  ${cached},
   dispose: client.dispose
 }
 `;
 }
 
-function page(board) {
+function page(board, script) {
   return `<!-- ${banner} -->
 <template>
   <scroll class="page" scroll-y="true">
@@ -108,6 +133,8 @@ function page(board) {
       <text class="button" onclick="refresh">刷新榜单</text>
     </div>
     <text class="note">{{ status }}</text>
+    <text class="model" if="{{model}}">{{ model }}</text>
+    <text class="scope" onclick="toggleScope">{{ scopeAction }}</text>
     <text class="heading">{{ heading }}</text>
     <text class="caption">{{ mine }}</text>
     <div class="row" for="{{rows}}">
@@ -119,22 +146,70 @@ function page(board) {
   </scroll>
 </template>
 <script>
-import router from "@system.router"
+${script}
+</script>
+<style>
+${styles(board)}
+</style>
+`;
+}
+
+function pageScript(board) {
+  return `import router from "@system.router"
+import device from "@system.device"
+
+// 只取设备公开型号。读不到或固件未回调时不阻塞游戏，也不猜测型号。
+function readModel() {
+  return new Promise(function (resolve) {
+    if (!device || typeof device.getInfo !== "function") return resolve("")
+    const timer = setTimeout(function () { resolve("") }, 1200)
+    function done(info) {
+      clearTimeout(timer)
+      const raw = info && typeof info.model === "string" ? info.model : ""
+      resolve(raw)
+    }
+    try {
+      device.getInfo({success: done, fail: function () { done(null) }})
+    } catch (e) { done(null) }
+  })
+}
 
 export default {
   private: {
     best: "--", pending: 0, status: "", heading: "总榜", mine: "暂无缓存",
+    model: "", sameModel: true, scopeAction: "正在识别型号…",
     rows: [], busy: true, epoch: 0, timer: 0
   },
   onShow() {
     const epoch = ++this.epoch
     this.busy = true
-    this.$app.$def.rank.cached().then((cached) => {
+    readModel().then((raw) => {
+      if (epoch !== this.epoch) return
+      const model = this.$app.$def.rank.normalizeModel(raw) || ""
+      this.model = model
+      this.sameModel = !!model
+      this.loadScope(false)
+    })
+  },
+  toggleScope() {
+    if (this.busy || !this.model) return
+    this.sameModel = !this.sameModel
+    this.loadScope(true)
+  },
+  loadScope(refresh) {
+    const epoch = ++this.epoch
+    this.busy = true
+    this.rows = []
+    this.mine = "暂无缓存"
+    this.heading = this.sameModel ? "同型号总榜" : "全部型号总榜"
+    this.scopeAction = !this.model ? "未识别型号 · 显示全部" : this.sameModel ? "切换到全部型号" : "切换到同型号"
+    this.$app.$def.rank.cached(this.sameModel ? this.model : "").then((cached) => {
       if (epoch !== this.epoch) return
       this.updateLocal()
       if (cached) this.showBoard(cached, true)
       this.status = ""
       this.busy = false
+      if (refresh) this.refresh()
     }, () => this.finish(epoch, "读取成绩失败"))
   },
   onHide() {
@@ -158,7 +233,7 @@ export default {
     this.pending = rank.pending()
   },
   showBoard(data, cached) {
-    this.heading = (cached ? "上次总榜" : "总榜") + " · " + data.total + " 人"
+    this.heading = (cached ? "上次" : "") + (this.sameModel ? "同型号" : "全部型号") + " · " + data.total + " 人"
     this.mine = data.me ? "我 · 第 " + data.me.rank + " 名 · " + data.me.score + " ${board.unit}" : data.entries.length ? "我还未上榜" : "暂无上榜成绩"
     this.rows = data.entries
   },
@@ -175,38 +250,42 @@ export default {
   refresh() {
     this.run(false)
   },
-  run(upload) {
+  run(upload, synced) {
     if (this.busy) return
     const rank = this.$app.$def.rank
     if (upload && !rank.pending()) {
-      this.status = "暂无待同步成绩"
+      this.status = rank.best() ? "没有新成绩待同步" : "${board.empty}"
       return
     }
     this.busy = true
-    this.status = upload ? "正在同步…" : "正在刷新…"
+    this.status = upload ? "正在同步…" : synced ? "已同步，正在刷新…" : "正在刷新…"
     const epoch = ++this.epoch
     // 部分固件的 app 定时器会挂起，页面仍可在协议最长等待时间后退出请求。
     this.timer = setTimeout(() => {
       if (epoch !== this.epoch) return
       rank.disconnect()
-      this.finish(epoch, "手机未响应，请重试")
+      this.finish(epoch, synced ? "已同步，榜单刷新失败" : "手机未响应，请重试")
       this.epoch++
     }, 121000)
-    rank.request(upload).then((data) => {
+    // 浏览全设备榜时同步仍需注明本机型号。
+    rank.request(upload, upload || this.sameModel ? this.model : "").then((data) => {
       if (epoch !== this.epoch) return
       if (!upload) {
         this.showBoard(data, false)
-        this.finish(epoch, "已刷新")
+        this.finish(epoch, synced ? "已同步并刷新榜单" : "已刷新")
+      } else if (data.rejected.length || data.remaining) {
+        this.finish(epoch, data.rejected.length ? "成绩未被接收" : "稍后重试")
       } else {
-        const text = data.rejected.length ? "成绩未被接收" : data.remaining ? "稍后重试" : "已同步，请刷新榜单"
-        this.finish(epoch, text)
+        this.finish(epoch, "已同步")
+        this.run(false, true)
       }
-    }, (error) => this.finish(epoch, error.message || "请打开 Kovela 的排行榜"))
+    }, (error) => this.finish(epoch, synced ? "已同步，榜单刷新失败" : (error.message || "请打开 Kovela 的排行榜")))
   }
+}`;
 }
-</script>
-<style>
-.page { width: 100%; height: 100%; flex-direction: column; align-items: center; background-color: #090c10; }
+
+function styles(board) {
+  return `.page { width: 100%; height: 100%; flex-direction: column; align-items: center; background-color: #090c10; }
 .space { height: 42px; }
 .end { height: 78px; }
 .back { width: 90px; height: 42px; text-align: center; font-size: 16px; color: #c5cdd6; }
@@ -217,11 +296,11 @@ export default {
 .button { width: 48%; height: 42px; border-radius: 14px; text-align: center; color: #ffffff; background-color: #282f38; font-size: 14px; }
 .sync { color: #10151c; background-color: ${board.accent}; }
 .note { width: 88%; font-size: 13px; text-align: center; color: #d4dce6; lines: 3; }
+.scope { width: 90%; height: 38px; font-size: 14px; color: ${board.accent}; text-align: center; }
+.model { width: 90%; margin-top: 6px; font-size: 12px; color: #b3bdc7; text-align: center; lines: 2; text-overflow: ellipsis; }
 .heading { height: 34px; margin-top: 10px; font-size: 17px; color: #ffffff; }
 .row { width: 90%; height: 36px; align-items: center; border-bottom-width: 1px; border-color: #21262d; }
 .position { width: 24px; font-size: 14px; color: ${board.accent}; }
 .name { flex: 1; font-size: 14px; lines: 1; text-overflow: ellipsis; }
-.value { font-size: 14px; color: #ffffff; }
-</style>
-`;
+.value { font-size: 14px; color: #ffffff; }`;
 }

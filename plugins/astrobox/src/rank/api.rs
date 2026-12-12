@@ -86,6 +86,8 @@ pub struct Session {
     pub token: String,
     pub expires_at: u64,
     pub player: Player,
+    pub can_manage: bool,
+    pub hidden: bool,
 }
 
 /// 上传给服务端的 AstroBox 账号资料（`account.get-current`，不含绑定）。
@@ -321,17 +323,20 @@ impl Backend {
         }
     }
 
-    pub async fn session(&self, profile: &Profile, share_avatar: bool) -> Result<Session, ApiError> {
+    pub async fn session(&self, profile: &Profile, share_avatar: bool, remove_avatar: bool) -> Result<Session, ApiError> {
         match self {
             Backend::Remote(base) => {
                 let owner = super::store::owner_key(base, &profile.source, &profile.id)
                     .ok_or_else(|| ApiError::new(0, "INTERNAL", "无法保存排行榜身份，请检查插件存储"))?;
-                let mut body = json!({"ownerKey": owner, "profile": {
+                let host = crate::host_install_id_bounded(Duration::from_secs(3)).await;
+                let terminal = super::store::terminal_id(host.as_deref(), base, &profile.source, &profile.id)
+                    .ok_or_else(|| ApiError::new(0, "INTERNAL", "无法保存终端信息"))?;
+                let mut body = json!({"ownerKey": owner, "terminalId": terminal, "profile": {
                     "id": profile.id, "source": profile.source, "name": profile.name
                 }});
-                if !share_avatar || profile.avatar.is_none() {
+                if remove_avatar {
                     body["profile"]["avatarJpeg"] = Value::Null;
-                } else if let Some(url) = profile.avatar.as_deref() {
+                } else if let Some(url) = profile.avatar.as_deref().filter(|_| share_avatar) {
                     // Missing field preserves an existing avatar on transient download failures.
                     if let Some(jpeg) = super::avatar::fetch(url).await {
                         body["profile"]["avatarJpeg"] = Value::String(jpeg);
@@ -461,6 +466,12 @@ impl Backend {
             Backend::Remote(base) => empty_call(Verb::Patch, base, "/players/me", Some(token), Some(json!({ "hidden": hidden }))).await,
             Backend::Local(dev) => local::with(dev, true, |db| db.set_hidden(token, hidden)),
         }
+    }
+
+    pub async fn verify_key(&self, token: &str, profile: &Profile, key: &str) -> Result<(), ApiError> {
+        let Self::Remote(base) = self else { return Err(ApiError::new(400, "BAD_REQUEST", "本地模式不需要管理凭据")) };
+        empty_call(Verb::Post, base, "/players/me/verify-key", Some(token),
+            Some(json!({"source":profile.source,"id":profile.id,"ownerKey":key}))).await
     }
 
     pub async fn delete_me(&self, token: &str) -> Result<(), ApiError> {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { Download, Share2, X } from "lucide-vue-next";
-import { periods, type Poster } from "../data/rank";
+import { deviceScope, periods, sourceModel, type Poster } from "../data/rank";
 import { renderPoster } from "../data/rankPoster";
 import { lockScroll } from "../motion/smooth";
 
@@ -12,8 +12,11 @@ const url = ref("");
 const file = shallowRef<File>();
 const canShare = ref(false);
 const error = ref("");
-const { game, period, personal, entries } = props.poster;
-const title = `${game.name} · ${periods[period]}${personal ? "个人成绩" : `前 ${entries.length} 名`}`;
+const { game, period, personal, entries, deviceModel } = props.poster;
+const heading = `${game.name} · ${periods[period]}${personal ? "个人成绩" : `前 ${entries.length} 名`}`;
+const scope = `设备范围：${deviceScope(deviceModel)}`;
+const source = personal ? `成绩设备：${sourceModel(entries[0])}` : "";
+const title = [heading, scope, source].filter(Boolean).join(" · ");
 let closed = false;
 
 async function generate() {
@@ -60,13 +63,17 @@ onBeforeUnmount(() => {
   <dialog
     ref="dialog"
     aria-labelledby="share-title"
+    aria-describedby="share-scope"
     data-lenis-prevent
     @close="emit('close')"
     @click.self="dialog?.close()"
   >
     <div class="panel">
       <header>
-        <h2 id="share-title">{{ title }}</h2>
+        <div>
+          <h2 id="share-title">{{ heading }}</h2>
+          <small id="share-scope">{{ scope }}<template v-if="source"> · {{ source }}</template></small>
+        </div>
         <button aria-label="关闭预览" title="关闭预览" @click="dialog?.close()">
           <X :size="21" />
         </button>
@@ -122,6 +129,14 @@ a {
 header {
   justify-content: space-between;
   margin-bottom: 12px;
+}
+header small {
+  display: block;
+  color: var(--fg-2);
+  font-size: 12px;
+  margin-top: 5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 h2 {
   font-size: 16px;

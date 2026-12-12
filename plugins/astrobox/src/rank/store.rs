@@ -6,6 +6,7 @@
 use super::api::Player;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::Cell;
+use sha2::{Digest, Sha256};
 
 fn default_server() -> String { format!("{}/api/kovela-rank/v1", crate::server_origin().trim_end_matches('/')) }
 pub const SETTINGS_FILE: &str = "kovela-rank-settings.json";
@@ -15,8 +16,10 @@ pub const LOCAL_DB_FILE: &str = "kovela-rank-local.json";
 #[serde(rename_all = "camelCase")]
 pub struct SavedSession {
     pub server: String,
-    /// `source:id`，账号切换后会话作废。
+    /// 序列化的 [source,id]，不同于旧版拼接格式，升级后重新建立账号会话。
     pub account: String,
+    #[serde(default)]
+    pub can_manage: bool,
     pub token: String,
     pub expires_at: u64,
     pub player: Player,
@@ -29,6 +32,7 @@ pub struct Settings {
     pub server: String,
     /// 用户是否同意在排行榜上公开 AstroBox 昵称。
     pub consent: bool,
+    pub consent_account: Option<String>,
     pub share_avatar: bool,
     /// 在榜单上隐藏自己（成绩照常保存）。
     pub hidden: bool,
@@ -39,11 +43,28 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { server: default_server(), consent: false, share_avatar: false, hidden: false, dev_games: Vec::new(), session: None }
+        Settings { server: default_server(), consent: false, consent_account: None, share_avatar: false, hidden: false, dev_games: Vec::new(), session: None }
     }
 }
 
 impl Settings {
+    /// A different AstroBox account must opt in before any score or avatar is sent.
+    pub fn accept_account(&mut self, source: &str, id: &str) -> bool {
+        if !self.consent { return false; }
+        let current = account_key(source, id);
+        let previous = self.consent_account.as_deref().or_else(|| self.session.as_ref().map(|s| s.account.as_str()));
+        if previous.is_some_and(|key| key != current && key != format!("{source}:{id}")) {
+            self.consent = false;
+            self.share_avatar = false;
+            self.hidden = false;
+            self.session = None;
+            self.consent_account = None;
+            return false;
+        }
+        self.consent_account = Some(current);
+        true
+    }
+
     pub fn is_local(&self) -> bool {
         self.server.trim().eq_ignore_ascii_case("local")
     }
@@ -101,25 +122,58 @@ pub fn save<T: Serialize>(name: &str, value: &T) -> bool {
 // A per-install seed never leaves the plugin. Switching servers must not expose
 // a credential that can be reused against the production service.
 fn derive_key(seed: &[u8;32], server: &str, source: &str, id: &str) -> String {
-    use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(seed);
     hash.update(serde_json::to_vec(&(server,source,id)).unwrap());
     format!("{:x}", hash.finalize())
 }
 
-pub fn owner_key(server: &str, source: &str, id: &str) -> Option<String> {
+fn seed() -> Option<[u8; 32]> {
     const FILE: &str = "kovela-rank-owner.json";
     let seed = match load::<Option<[u8;32]>>(FILE) {
         Some(seed) => seed,
         None => {
+            // A broken seed file is not a first installation. Never overwrite it.
+            if candidates(FILE).iter().any(|path| std::fs::metadata(path).is_ok()) { return None; }
             let mut seed = [0u8;32];
             getrandom::fill(&mut seed).ok()?;
             if !save(FILE, &seed) { return None; }
             seed
         }
     };
-    Some(derive_key(&seed, server, source, id))
+    Some(seed)
+}
+
+pub fn account_key(source: &str, id: &str) -> String {
+    serde_json::to_string(&(source, id)).unwrap()
+}
+
+pub fn terminal_id(host: Option<&str>, server: &str, source: &str, id: &str) -> Option<String> {
+    // This is a pseudonym, not proof of control. No raw host identifier on the wire.
+    let mut hash = Sha256::new();
+    hash.update(b"kovela-rank/terminal/v1");
+    match host {
+        Some(value) => hash.update(value.as_bytes()),
+        None => hash.update(seed()?),
+    }
+    hash.update(serde_json::to_vec(&(server, source, id)).unwrap());
+    Some(format!("{:x}", hash.finalize()))
+}
+
+pub fn scope(server: &str, source: &str, id: &str) -> String {
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&(server, source, id)).unwrap()))
+}
+
+pub fn save_restored_key(scope: &str, key: &str) -> bool {
+    save(&format!("kovela-rank-management-{scope}.json"), &key)
+}
+
+pub fn owner_key(server: &str, source: &str, id: &str) -> Option<String> {
+    let file = format!("kovela-rank-management-{}.json", scope(server, source, id));
+    if let Some(key) = load::<Option<String>>(&file) {
+        return (key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(key);
+    }
+    Some(derive_key(&seed()?, server, source, id))
 }
 
 #[cfg(test)]
@@ -134,6 +188,27 @@ mod tests {
         assert_eq!(settings.server, default_server());
         assert!(!settings.share_avatar);
         assert!(!settings.is_local());
+    }
+
+    #[test]
+    fn switching_accounts_does_not_reuse_consent() {
+        let mut settings = Settings { consent:true, share_avatar:true, ..Default::default() };
+        assert!(settings.accept_account("host", "alice"));
+        assert!(settings.accept_account("host", "alice"));
+        assert!(!settings.accept_account("host", "bob"));
+        assert!(!settings.consent && !settings.share_avatar);
+        assert!(!settings.accept_account("host", "bob"));
+    }
+
+    #[test]
+    fn terminal_hint_is_scoped_and_account_keys_do_not_collide() {
+        let host = Some("ab-install-test");
+        let terminal = terminal_id(host, DEFAULT_SERVER, "host", "1").unwrap();
+        assert_eq!(terminal.len(), 64);
+        assert_eq!(Some(&terminal), terminal_id(host, DEFAULT_SERVER, "host", "1").as_ref());
+        assert_ne!(Some(&terminal), terminal_id(host, DEFAULT_SERVER, "host", "2").as_ref());
+        assert_ne!(Some(&terminal), terminal_id(host, "https://other", "host", "1").as_ref());
+        assert_ne!(account_key("a:b", "c"), account_key("a", "b:c"));
     }
 
     #[test]

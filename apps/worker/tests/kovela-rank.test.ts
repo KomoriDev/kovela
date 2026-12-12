@@ -15,7 +15,7 @@ test("ranking periods start at Shanghai midnight and Monday", () => {
   assert.equal(buckets(monday).week, buckets(monday + 86400000).week);
 });
 
-async function ranking(t: TestContext) {
+async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promise<void>) {
   const platform = await getPlatformProxy<Env>({
     configPath: fileURLToPath(new URL("./wrangler.jsonc", import.meta.url)),
     persist: false,
@@ -25,7 +25,8 @@ async function ranking(t: TestContext) {
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql"]) {
+  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql"]) {
+    if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
       "utf8",
@@ -86,7 +87,7 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
     call(
       "/sessions",
       "POST",
-      { profile, ownerKey: char.repeat(64) },
+      { profile: { ...profile, id: profile.id + char }, ownerKey: char.repeat(64) },
       undefined,
       201,
     );
@@ -244,6 +245,258 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   }), measuredEnv);
   assert.deepEqual(await response.json(), large);
   t.diagnostic(`1000 players, rank 900, top 10: ${costs.join(" + ")} = ${costs.reduce((a,b)=>a+b,0)} rows read`);
+  assert.equal(costs.length, 4); // No directory work for existing clients.
+  await db.prepare(`INSERT INTO rank_model_bests(player,game,board,period,bucket,value,achieved_at,seq,hidden,device_model)
+    SELECT player,game,board,period,bucket,value,achieved_at,seq,hidden,
+      CASE WHEN value=999 THEN 'Band Pro' WHEN value%2 THEN 'Band 9' ELSE 'band 9' END
+    FROM rank_bests WHERE period='all'`).run();
+  costs.length = 0;
+  const filtered = await worker.fetch(new Request("https://kovela.example" + rankPrefix + list + "?deviceModel=band+pro&includeModels=1"), measuredEnv);
+  const tiny = await filtered.json();
+  assert.equal(tiny.total, 1);
+  assert.equal(tiny.entries[0].deviceModel, "Band Pro");
+  assert.deepEqual(tiny.deviceModels, ["band 9", "Band Pro"]);
+  t.diagnostic(`1000 model rows, 2 models, 1 match: ${costs.join(" + ")} rows read (count, page, directory)`);
+  assert.equal(costs.length, 3);
+  assert.ok(costs.every(n => n < 30), `model lookup must seek rather than scan: ${costs}`);
+});
+
+const melon = "/games/com.komoridev.watermelon";
+const melonList = melon + "/boards/classic/entries";
+const record = (id: string, value: number, deviceModel?: unknown) => ({
+  clientId: id.padEnd(16, "_"), board: "classic", value, achievedAt: Date.now(), deviceModel,
+});
+
+test("one account across terminals: shared ranks, independent sessions, separate management", async (t) => {
+  const {call, db, worker, env} = await ranking(t);
+  const profile = {source: "casAstralsight", id: "same-account", name: "KomoriDev"};
+  const login = (key: string, terminal: string, fields = {}) => call("/sessions", "POST", {
+    profile: {...profile, ...fields}, ownerKey: key.repeat(64), terminalId: terminal.repeat(64),
+  }, undefined, 201);
+  const photo = (await jpeg("#557700")).toString("base64");
+  const a = await login("a", "1", {avatarJpeg: photo});
+  assert.ok(a.canManage && a.player.avatar);
+  const b = await login("b", "2", {name:"different", avatarJpeg:null});
+  assert.equal(b.canManage, false);
+  assert.deepEqual(b.player, a.player);
+  const send = (token: string, id: string, model: string, value: number) =>
+    call(melon + "/scores:batch", "POST", {scores:[record(id,value,model)]}, token);
+  await send(a.token, "band", "Band 9", 11879);
+  await send(b.token, "watch", "Watch 5", 8000);
+  for (const token of [a.token, b.token]) {
+    for (const model of ["", "Band 9", "Watch 5"]) {
+      const board = await call(melonList + "?deviceModel=" + encodeURIComponent(model), "GET", undefined, token);
+      assert.equal(board.total, 1);
+      assert.equal(board.me.value, model === "Watch 5" ? 8000 : 11879);
+      assert.equal(board.entries[0].me, true);
+    }
+  }
+  const progress = melon + "/progress/me";
+  const save = {baseRev:0,data:{private:true},updatedAt:Date.now()};
+  await call(progress,"PUT",save,a.token);
+  await call(progress,"GET",undefined,b.token,403);
+  await call(progress,"PUT",save,b.token,403);
+  await call("/players/me","DELETE",undefined,b.token,403);
+  const verify = (key: string, expected: number) => call("/players/me/verify-key", "POST", {
+    source: profile.source, id: profile.id, ownerKey: key.repeat(64),
+  }, b.token, expected);
+  await verify("b",403);
+  await verify("a",204);
+  await call("/players/me","PATCH",{hidden:true},b.token,403);
+  const upgrade = await login("c", "1", {avatarJpeg:null});
+  assert.equal(upgrade.canManage, false);
+  assert.deepEqual(upgrade.player, a.player);
+  assert.equal((await call(melonList,"GET",undefined,upgrade.token)).entries[0].me, true);
+  assert.equal((await worker.fetch(new Request(a.player.avatar.url),env)).status,200);
+  const renewed = await login("b", "2");
+  await call(melonList, "GET", undefined, b.token, 401);
+  assert.equal((await call(progress, "GET", undefined, a.token)).data.private,true);
+  const restored = await login("a", "2");
+  assert.equal(restored.canManage, true);
+  assert.equal((await call(progress, "GET", undefined, restored.token)).data.private,true);
+  assert.notEqual((await login("a","1",{id:"different"})).player.id,a.player.id);
+  assert.notEqual((await login("a","1",{source:"waterFlames"})).player.id,a.player.id);
+  await call("/players/me","PATCH",{hidden:true},a.token);
+  assert.equal((await call(melonList,"GET",undefined,renewed.token)).total,0);
+  await call(melon+"/scores:batch","POST",{scores:[record("hidden",1)]},renewed.token,403);
+  await call("/players/me","DELETE",undefined,restored.token,204);
+  for (const token of [a.token,renewed.token,upgrade.token,restored.token]) await call(melonList,"GET",undefined,token,401);
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_sessions WHERE player=?").bind(a.player.id).first("n"),0);
+});
+
+test("an existing owner can claim their old record but a namesake cannot", async (t) => {
+  const profile = {source:"host",id:"original",name:"guest"};
+  const ownerKey = "c".repeat(64);
+  const owner = createHash("sha256").update(JSON.stringify([profile.source,profile.id,ownerKey])).digest("hex");
+  const {call} = await ranking(t, async old => {
+    await old.prepare(`INSERT INTO rank_players(id,owner_hash,token_hash,expires_at,name) VALUES('legacy',?,'old-token',0,'guest')`).bind(owner).run();
+  });
+  const other = await call("/sessions","POST",{profile:{...profile,id:"other"},ownerKey},undefined,201);
+  assert.notEqual(other.player.id,"legacy");
+  const claimed = await call("/sessions","POST",{profile,ownerKey},undefined,201);
+  assert.equal(claimed.player.id,"legacy");
+  assert.equal(claimed.canManage,true);
+});
+
+test("0010 preserves old scores and receipts without inferring a model", async (t) => {
+  const token = "b".repeat(64);
+  const { call, db } = await ranking(t, async (old) => {
+    const game = "com.komoridev.watermelon";
+    await old.batch([
+      old.prepare(`INSERT INTO rank_players(id,owner_hash,token_hash,expires_at,name) VALUES('old','owner',?,?, '旧玩家')`)
+        .bind(createHash("sha256").update(token).digest("hex"), Date.now() + 3600000),
+      old.prepare(`INSERT INTO rank_receipts(player,game,client_id,batch,received_at) VALUES('old',?,?,'first',?)`)
+        .bind(game, record("old", 100).clientId, Date.now()),
+      ...Object.entries(buckets(Date.now())).map(([period, bucket]) =>
+        old.prepare(`INSERT INTO rank_bests VALUES('old',?,'classic',?,?,100,1234,1,0)`).bind(game, period, bucket)),
+    ]);
+  });
+  for (const period of ["all", "day", "week"]) {
+    const page = await call(melonList + "?includeModels=1&period=" + period);
+    assert.deepEqual(page.deviceModels, []);
+    assert.equal(page.deviceModel, "");
+    assert.equal(page.total, 1);
+    assert.equal(page.entries[0].deviceModel, "");
+    assert.equal(page.entries[0].achievedAt, 1234);
+  }
+  const {results} = await call(melon + "/scores:batch", "POST", {scores: [
+    record("old", 999, "Never"), record("new", 75, "Band 8"), record("other", 100, "Band 9"),
+  ]}, token);
+  assert.equal(results[0].status, "duplicate");
+  assert.equal(results[1].best, 75);
+  assert.equal((await call(melonList + "?deviceModel=Never")).total, 0);
+  const tied = await call(melonList + "?deviceModel=&includeModels=1");
+  assert.deepEqual(tied.deviceModels, ["Band 8", "Band 9"]);
+  assert.equal(tied.entries[0].deviceModel, "");
+  await call(melon + "/scores:batch", "POST", {scores: [record("higher", 120, "Band 9")]}, token);
+  assert.equal((await call(melonList)).entries[0].deviceModel, "Band 9");
+  await call(melon + "/scores:batch", "POST", {scores: [record("legacy", 150)]}, token);
+  assert.equal((await call(melonList)).entries[0].deviceModel, "");
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_model_bests").first("n"), 6);
+});
+
+test("0011 clears only the original pre-model test scores and keeps replay protection", async (t) => {
+  const { db } = await ranking(t);
+  const birds = "f8eba5f1-bd9d-48bc-86d0-aa05658abc63";
+  const fruit = "97a7a4e7-e140-4a48-8fa5-bc91ffbaa9b7";
+  const game = "com.komoridev.watermelon";
+  const insert = (player: string, period: string, at: number, model = "") =>
+    db.prepare(`INSERT INTO rank_bests(player,game,board,period,bucket,value,achieved_at,seq,hidden,device_model)
+      VALUES(?,?,?,?,0,?,?,1,0,?)`).bind(player, player === birds ? "com.komoridev.angrybirds" : game,
+        player === birds ? "stars" : "classic", period, player === birds ? 83 : 11879, at, model);
+  await db.batch([
+    ...[birds, fruit, "other"].map(id => db.prepare(`INSERT INTO rank_players(id,owner_hash,token_hash,expires_at,name)
+      VALUES(?,?,?,0,'KomoriDev')`).bind(id,id,id)),
+    db.prepare(`INSERT INTO rank_receipts(player,game,client_id,batch,received_at) VALUES(?,?,'cid','test',1)`).bind(fruit,game),
+    ...["all", "week", "day"].flatMap(period => [
+      insert(birds, period, 1797080101710), insert(fruit, period, 1797076835298),
+    ]),
+    insert("other", "all", 1797076835298),
+  ]);
+  const sql = await readFile(new URL("../migrations/0011_remove_pre_model_test_scores.sql", import.meta.url), "utf8");
+  assert.equal((await db.prepare(sql).run()).meta.changes, 6);
+  assert.equal(await db.prepare("SELECT player FROM rank_bests").first("player"), "other");
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_players").first("n"), 3);
+  assert.equal(await db.prepare("SELECT player FROM rank_receipts").first("player"), fruit);
+  await db.batch([insert(fruit, "all", 1797076835298, "Band 10"), insert(birds, "day", 1797080101711)]);
+  assert.equal((await db.prepare(sql).run()).meta.changes, 0);
+});
+
+test("model bests are independent, case-insensitive and use the winning spelling", async (t) => {
+  const { call, db } = await ranking(t);
+  const login = (id: string) => call("/sessions", "POST", {
+    profile: {source: "host", id, name: id}, ownerKey: id.repeat(64),
+  }, undefined, 201);
+  const a = await login("a"), b = await login("b"), c = await login("c");
+  const submit = async (token: string, ...scores: ReturnType<typeof record>[]) =>
+    (await call(melon + "/scores:batch", "POST", {scores}, token)).results;
+  const list = (query: string, token?: string) => call(melonList + "?" + query, "GET", undefined, token);
+  const band = "deviceModel=+band++9+";
+  const model2 = "小米手环 10 Pro（NFC）+ A-1.2/B";
+  await submit(b.token, record("b1", 100, "Band 9"));
+  const results = await submit(a.token,
+    record("a1", 30, "Band 9"), record("a2", 100, " BAND　 9 "),
+    record("a3", 500, model2), record("a4", 140), record("a3", 800, "Invalid 1"));
+  assert.deepEqual(results.map((r) => [r.status, r.best, r.rank]), [
+    ["accepted",100,2], ["accepted",100,2], ["accepted",500,1], ["accepted",500,1], ["duplicate",undefined,undefined],
+  ]);
+  await submit(c.token, record("c1", 20, "band 9"), record("c2", 300, "Watch S1"));
+  const all = await list("includeModels=1&limit=1", a.token);
+  assert.equal(all.total, 3);
+  assert.equal(all.entries[0].deviceModel, model2);
+  assert.deepEqual(all.deviceModels, ["Band 9", "Watch S1", model2]);
+  const scoped = await list(band + "&limit=1", a.token);
+  assert.equal(scoped.deviceModel, "band 9");
+  assert.equal(scoped.deviceModels, undefined);
+  assert.equal(scoped.total, 3);
+  assert.equal(scoped.me.rank, 2);
+  assert.equal(scoped.me.value, 100);
+  assert.equal(scoped.entries[0].player.id, b.player.id);
+  assert.equal(scoped.entries[0].me, false);
+  const second = await list(band + "&limit=1&cursor=" + scoped.nextCursor, a.token);
+  assert.equal(second.entries[0].deviceModel, "BAND 9");
+  assert.equal(second.entries[0].me, true);
+  assert.equal(second.entries[0].rank, 2);
+  assert.equal((await list(band + "&limit=1&around=true", a.token)).entries[0].rank, 2);
+  assert.equal((await list("deviceModel=" + encodeURIComponent(model2), b.token)).me, null);
+  assert.equal((await list("deviceModel=No+Such+Model")).total, 0);
+  await call("/games/com.komoridev.angrybirds/scores:batch", "POST", { scores: [{...record("a1", 5, "Watch 3"), board: "stars"}] }, a.token);
+  assert.equal((await list("includeModels=1")).deviceModels.includes("Watch 3"), false);
+
+  // Expire the period buckets, never the receipts. Delayed retries must stay out.
+  await db.batch(["rank_bests", "rank_model_bests"].map(table =>
+    db.prepare(`UPDATE ${table} SET bucket=bucket-1 WHERE period<>'all'`)));
+  assert.equal((await submit(a.token, record("a2", 777, "New 1")))[0].status, "duplicate");
+  const empty = await list(band + "&period=day&includeModels=1", a.token);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.me, null);
+  assert.deepEqual(empty.deviceModels, all.deviceModels);
+  await submit(a.token, record("a5", 10, "Band 9"));
+  for (const period of ["week", "day"]) {
+    const page = await list(band + "&period=" + period, a.token);
+    assert.equal(page.me.rank, 1);
+    assert.equal(page.me.value, 10);
+    assert.equal(page.entries[0].deviceModel, "Band 9");
+    assert.equal((await list("period=" + period)).entries[0].deviceModel, "Band 9");
+  }
+  assert.equal((await list(band, a.token)).me.rank, 2);
+  await call("/players/me", "PATCH", {hidden: true}, a.token);
+  const hidden = await submit(a.token, record("a6", 150, "band 9"), record("a7", 999, "Private 1"));
+  assert.equal(hidden[0].rank, null);
+  assert.equal((await list(band, a.token)).me, null);
+  assert.equal((await list(band, c.token)).me.rank, 2);
+  assert.deepEqual((await list("includeModels=1")).deviceModels, ["Band 9", "Watch S1"]);
+  await call("/players/me", "PATCH", {hidden: false}, a.token);
+  assert.equal((await list(band, a.token)).me.rank, 1);
+  assert.equal((await list("deviceModel=Private+1")).total, 1);
+  await call("/players/me", "DELETE", undefined, a.token, 204);
+  assert.equal((await list(band)).total, 2);
+  assert.deepEqual((await list("includeModels=1")).deviceModels, ["Band 9", "Watch S1"]);
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_model_bests WHERE player=?").bind(a.player.id).first("n"), 0);
+});
+
+test("model validation keeps placeholders out and rejects invalid filters", async t => {
+  const {call} = await ranking(t);
+  const {token} = await call("/sessions", "POST", {
+    profile: {source: "host", id: "user", name: "玩家"}, ownerKey: "b".repeat(64),
+  }, undefined, 201);
+  const unknown = [undefined,"", " ", "UNKNOWN", "unknown device", "N/A", "--", "未识别", "未知设备", "手表", "watch", "null"];
+  const invalid = [null, 123, {}, [], "x".repeat(65), "X\n", "X\t2", "x\0", "<img>", "x\u200b", "a\u202e", "😘"];
+  const submit = async (models: unknown[], prefix: string) => (await call(melon + "/scores:batch", "POST", {
+    scores: models.map((m,i) => record(prefix + i, 10 + i, m)),
+  }, token)).results;
+  assert.ok((await submit(unknown, "u")).every(r => r.status === "accepted"));
+  assert.ok((await submit(invalid, "i")).every(r => r.reason === "INVALID_DEVICE_MODEL"));
+  const blank = await call(melonList + "?deviceModel=++&includeModels=1");
+  assert.deepEqual(blank.deviceModels, []);
+  assert.equal(blank.deviceModel, "");
+  assert.equal(blank.entries[0].deviceModel, "");
+  const valid = ["中".repeat(64), " A.B_3+ (Gen 2), SX: 5/4 ", "Watch\u00a0 Pro", "乐·享：表（1），Pro"];
+  assert.ok((await submit(valid, "v")).every(r => r.status === "accepted"));
+  assert.equal((await call(melonList + "?deviceModel=watch+pro")).entries[0].deviceModel, "Watch Pro");
+  for (const filter of ["Unknown", "X\t", "x".repeat(65), "<?>"]) {
+    await call(melonList + "?deviceModel=" + encodeURIComponent(filter), "GET", undefined, undefined, 400);
+  }
 });
 
 function jpeg(background: string, width = 96, progressive = false) {

@@ -3,6 +3,8 @@ import { games, type Game } from "./games";
 const api = "/api/kovela-rank/v1";
 export const periods = { all: "总榜", week: "周榜", day: "日榜" };
 export type Period = keyof typeof periods;
+export const deviceScope = (model: string) => model || "全部型号";
+export const sourceModel = (entry: Entry) => entry.deviceModel || "型号未知";
 export interface Board {
   id: string;
   name: string;
@@ -19,15 +21,19 @@ export interface Entry {
   };
   value: number;
   achievedAt: number;
+  deviceModel?: string;
 }
 export interface Ranking {
   entries: Entry[];
   total: number;
   nextCursor: string | null;
+  deviceModel?: string;
+  deviceModels?: string[];
 }
 export interface Poster {
   game: RankedGame;
   period: Period;
+  deviceModel: string;
   entries: Entry[];
   personal: boolean;
   date: string;
@@ -74,9 +80,12 @@ export async function ranking(
   period: Period,
   cursor: string,
   signal: AbortSignal,
+  deviceModel = "",
 ) {
   const query = new URLSearchParams({ period, limit: "10" });
+  if (deviceModel) query.set("deviceModel", deviceModel);
   if (cursor) query.set("cursor", cursor);
+  else query.set("includeModels", "1");
   const path = `/games/${encodeURIComponent(game.productId)}/boards/${encodeURIComponent(game.board.id)}/entries?${query}`;
   const result = await read<Ranking>(path, signal);
   if (!Array.isArray(result.entries) || !Number.isInteger(result.total))
