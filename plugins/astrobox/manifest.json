@@ -1,7 +1,7 @@
 {
   "name": "Kovela",
   "icon": "icon.png",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "集成 Kovela 激活 / 排行榜服务",
   "author": "Komorebi",
   "website": "https://kovela.komoridevs.icu",

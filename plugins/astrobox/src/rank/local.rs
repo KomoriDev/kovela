@@ -40,6 +40,16 @@ const OFFSET_MS: u64 = 8 * 3_600_000;
 struct Record {
     value: Number,
     at: u64,
+    #[serde(default)]
+    device_model: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PlayerScores {
+    #[serde(flatten)]
+    global: Slot,
+    #[serde(default)]
+    models: BTreeMap<String, Slot>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,7 +73,7 @@ struct LocalPlayer {
 struct LocalGame {
     boards: Vec<Board>,
     /// 榜单 → 玩家 → 成绩
-    scores: BTreeMap<String, BTreeMap<String, Slot>>,
+    scores: BTreeMap<String, BTreeMap<String, PlayerScores>>,
     progress: BTreeMap<String, Progress>,
 }
 
@@ -105,13 +115,23 @@ fn better(order: &str, a: &Number, b: &Number) -> bool {
     if order == "asc" { number(a) < number(b) } else { number(a) > number(b) }
 }
 
-fn merge(board: &Board, previous: Option<&Record>, value: &Number, at: u64) -> Record {
-    match (board.aggregate.as_str(), previous) {
-        (_, None) => Record { value: value.clone(), at },
-        ("sum", Some(old)) => Record { value: add(&old.value, value), at },
-        ("latest", Some(_)) => Record { value: value.clone(), at },
-        (_, Some(old)) if better(&board.order, value, &old.value) => Record { value: value.clone(), at },
-        (_, Some(old)) => old.clone(),
+impl Slot {
+    fn submit(&mut self, board: &Board, score: &Submission, now: u64) {
+        let merge = |previous: Option<&Record>| {
+            let value = match (board.aggregate.as_str(), previous) {
+                ("sum", Some(old)) => add(&old.value, &score.value),
+                ("latest", _) | (_, None) => score.value.clone(),
+                (_, Some(old)) if better(&board.order, &score.value, &old.value) => score.value.clone(),
+                (_, Some(old)) => return old.clone(),
+            };
+            Record { value, at: now, device_model: score.device_model.clone() }
+        };
+        self.all = Some(merge(self.all.as_ref()));
+        for (period, store) in [("week", &mut self.week), ("day", &mut self.day)] {
+            let key = period_key(period, now);
+            let previous = store.as_ref().filter(|(k, _)| *k == key).map(|(_, record)| record);
+            *store = Some((key, merge(previous)));
+        }
     }
 }
 
@@ -198,15 +218,16 @@ impl LocalDb {
                     entry.boards.push(Board::auto(&score.board));
                 }
                 let board = entry.boards.iter().find(|board| board.id == score.board).cloned().unwrap_or_else(|| Board::auto(&score.board));
-                let slot = entry.scores.entry(score.board.clone()).or_default().entry(player.clone()).or_default();
-                slot.all = Some(merge(&board, slot.all.as_ref(), &score.value, now));
-                for (period, store) in [("week", &mut slot.week), ("day", &mut slot.day)] {
-                    let key = period_key(period, now);
-                    let previous = store.as_ref().filter(|(k, _)| *k == key).map(|(_, record)| record.clone());
-                    *store = Some((key, merge(&board, previous.as_ref(), &score.value, now)));
-                }
+                let scores = entry.scores.entry(score.board.clone()).or_default().entry(player.clone()).or_default();
+                scores.global.submit(&board, score, now);
+                let model = score.device_model.to_ascii_lowercase();
+                let slot = if model.is_empty() { &scores.global } else {
+                    let slot = scores.models.entry(model.clone()).or_default();
+                    slot.submit(&board, score, now);
+                    slot
+                };
                 let best = slot.all.as_ref().map(|record| record.value.clone());
-                let rank = self.rank_of(game, &board, "all", &player, now);
+                let rank = self.rank_of(game, &board, "all", &player, &model, now);
                 ScoreResult { client_id: score.client_id.clone(), status: "accepted".into(), reason: None, best, rank }
             };
             let seen = self.seen.entry(player.clone()).or_default();
@@ -220,7 +241,7 @@ impl LocalDb {
     }
 
     /// 某个周期里所有可见玩家的成绩，已排好序。
-    fn ranked(&self, game: &str, board: &Board, period: &str, now: u64) -> Vec<(String, Record)> {
+    fn ranked(&self, game: &str, board: &Board, period: &str, model: &str, now: u64) -> Vec<(String, Record)> {
         let key = period_key(period, now);
         let mut rows: Vec<(String, Record)> = self
             .games
@@ -230,7 +251,8 @@ impl LocalDb {
                 players
                     .iter()
                     .filter(|(id, _)| self.players.iter().any(|p| &p.id == *id && !p.hidden))
-                    .filter_map(|(id, slot)| {
+                    .filter_map(|(id, scores)| {
+                        let slot = if model.is_empty() { &scores.global } else { scores.models.get(model)? };
                         let record = match period {
                             "week" => slot.week.as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r),
                             "day" => slot.day.as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r),
@@ -252,15 +274,15 @@ impl LocalDb {
         rows
     }
 
-    fn rank_of(&self, game: &str, board: &Board, period: &str, player: &str, now: u64) -> Option<u64> {
-        self.ranked(game, board, period, now)
+    fn rank_of(&self, game: &str, board: &Board, period: &str, player: &str, model: &str, now: u64) -> Option<u64> {
+        self.ranked(game, board, period, model, now)
             .iter()
             .position(|(id, _)| id == player)
             .map(|index| index as u64 + 1)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn entries(&self, token: Option<&str>, game: &str, board: &str, period: &str, limit: u32, around: bool, now: u64) -> Result<Leaderboard, ApiError> {
+    pub fn entries(&self, token: Option<&str>, game: &str, board: &str, period: &str, limit: u32, around: bool, model: &str, now: u64) -> Result<Leaderboard, ApiError> {
         let me = match token {
             Some(token) => Some(self.player_of(token)?.id.clone()),
             None => None,
@@ -271,7 +293,16 @@ impl LocalDb {
             .and_then(|game| game.boards.iter().find(|b| b.id == board))
             .cloned()
             .ok_or_else(|| ApiError::new(404, "UNKNOWN_BOARD", "这个榜单还没有任何成绩"))?;
-        let rows = self.ranked(game, &config, period, now);
+        let rows = self.ranked(game, &config, period, &model.to_ascii_lowercase(), now);
+        let mut models = BTreeMap::new();
+        if let Some(scores) = self.games.get(game).and_then(|g| g.scores.get(board)) {
+            for (id, player) in scores {
+                if !self.players.iter().any(|p| &p.id == id && !p.hidden) { continue; }
+                for (key, slot) in &player.models {
+                    if let Some(best) = &slot.all { models.insert(key, best.device_model.clone()); }
+                }
+            }
+        }
         let mine = me.as_ref().and_then(|me| rows.iter().position(|(id, _)| id == me));
         let limit = limit.clamp(1, 100) as usize;
         let start = match (around, mine) {
@@ -288,6 +319,7 @@ impl LocalDb {
                 Some(Entry {
                     rank: index as u64 + 1,
                     player: Self::public(player),
+                    device_model: record.device_model.clone(),
                     value: record.value.clone(),
                     achieved_at: record.at,
                     me: me.as_deref() == Some(id.as_str()),
@@ -296,6 +328,8 @@ impl LocalDb {
             .collect();
         Ok(Leaderboard {
             board: config,
+            device_model: model.into(),
+            device_models: models.into_values().collect(),
             period: period.into(),
             total: rows.len() as u64,
             entries,
@@ -364,7 +398,7 @@ mod tests {
     }
 
     fn score(cid: &str, value: i64) -> Submission {
-        Submission { client_id: cid.into(), board: "classic".into(), value: Number::from(value), achieved_at: NOW, duration_ms: None, meta: None }
+        Submission { client_id: cid.into(), board: "classic".into(), value: Number::from(value), achieved_at: NOW, device_model: String::new(), duration_ms: None, meta: None }
     }
 
     fn db() -> LocalDb {
@@ -383,7 +417,7 @@ mod tests {
         assert_eq!(results[0].rank, Some(2));
         assert_eq!(results[1].status, "duplicate");
 
-        let board = db.entries(Some(&a), GAME, "classic", "all", 10, false, NOW + 3).unwrap();
+        let board = db.entries(Some(&a), GAME, "classic", "all", 10, false, "", NOW + 3).unwrap();
         assert_eq!(board.total, 2);
         assert_eq!(board.entries[0].player.name, "Bob");
         assert!(board.entries[1].me);
@@ -403,9 +437,9 @@ mod tests {
         let mut db = db();
         let a = db.session(&profile("1", "Alice")).token;
         db.submit(&a, GAME, &[score("aaaaaaaaaaaaaaaa", 100)], NOW).unwrap();
-        assert_eq!(db.entries(None, GAME, "classic", "day", 10, false, NOW).unwrap().total, 1);
-        assert_eq!(db.entries(None, GAME, "classic", "day", 10, false, NOW + DAY_MS).unwrap().total, 0);
-        assert_eq!(db.entries(None, GAME, "classic", "all", 10, false, NOW + DAY_MS).unwrap().total, 1);
+        assert_eq!(db.entries(None, GAME, "classic", "day", 10, false, "", NOW).unwrap().total, 1);
+        assert_eq!(db.entries(None, GAME, "classic", "day", 10, false, "", NOW + DAY_MS).unwrap().total, 0);
+        assert_eq!(db.entries(None, GAME, "classic", "all", 10, false, "", NOW + DAY_MS).unwrap().total, 1);
     }
 
     #[test]
@@ -434,7 +468,7 @@ mod tests {
         let a = db.session(&profile("1", "Alice")).token;
         db.submit(&a, GAME, &[score("aaaaaaaaaaaaaaaa", 1)], NOW).unwrap();
         db.set_hidden(&a, true).unwrap();
-        assert_eq!(db.entries(None, GAME, "classic", "all", 10, false, NOW).unwrap().total, 0);
+        assert_eq!(db.entries(None, GAME, "classic", "all", 10, false, "", NOW).unwrap().total, 0);
         db.delete_player(&a).unwrap();
         assert!(db.get_progress(&a, GAME).is_err());
     }
@@ -446,6 +480,26 @@ mod tests {
         db.submit(&a, GAME, &[score("aaaaaaaaaaaaaaaa", 7)], NOW).unwrap();
         let text = serde_json::to_string(&db).unwrap();
         let restored: LocalDb = serde_json::from_str(&text).unwrap();
-        assert_eq!(restored.entries(None, GAME, "classic", "all", 10, false, NOW).unwrap().entries[0].value, Number::from(7));
+        assert_eq!(restored.entries(None, GAME, "classic", "all", 10, false, "", NOW).unwrap().entries[0].value, Number::from(7));
+    }
+
+    #[test]
+    fn separate_models_keep_their_own_best_and_hide_with_the_player() {
+        let mut db = db();
+        let a = db.session(&profile("1", "Alice")).token;
+        let b = db.session(&profile("2", "Bob")).token;
+        let on = |model:&str, cid:&str, value| Submission { device_model:model.into(), ..score(cid, value) };
+        db.submit(&a, GAME, &[on("Band 10", "a", 100),on("Watch 5", "b", 42)], NOW).unwrap();
+        db.submit(&b, GAME, &[on("Watch 5", "c", 51)], NOW).unwrap();
+        let list = |db:&LocalDb, model:&str| db.entries(Some(&a), GAME, "classic", "all", 10, false, model, NOW).unwrap();
+        assert_eq!(list(&db, "").total, 2);
+        assert_eq!(list(&db, "").entries[0].device_model, "Band 10");
+        let watch = list(&db, "watch 5");
+        assert_eq!(watch.me.unwrap().rank, 2);
+        assert_eq!(watch.entries[1].value, Number::from(42));
+        assert_eq!(watch.device_models, ["Band 10", "Watch 5"]);
+        db.set_hidden(&a, true).unwrap();
+        assert_eq!(list(&db, "Band 10").total, 0);
+        assert_eq!(list(&db, "").device_models, ["Watch 5"]);
     }
 }

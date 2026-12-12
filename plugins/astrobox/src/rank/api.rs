@@ -105,6 +105,8 @@ pub struct Submission {
     pub board: String,
     pub value: Number,
     pub achieved_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +131,8 @@ pub struct ScoreResult {
 pub struct Entry {
     pub rank: u64,
     pub player: Player,
+    #[serde(default)]
+    pub device_model: String,
     pub value: Number,
     #[serde(default)]
     pub achieved_at: u64,
@@ -149,6 +153,10 @@ pub struct Mine {
 #[serde(rename_all = "camelCase")]
 pub struct Leaderboard {
     pub board: Board,
+    #[serde(default)]
+    pub device_model: String,
+    #[serde(default)]
+    pub device_models: Vec<String>,
     pub period: String,
     pub total: u64,
     pub entries: Vec<Entry>,
@@ -332,7 +340,19 @@ impl Backend {
                 if !super::with(|s| s.settings.consent && s.settings.share_avatar == share_avatar && s.settings.server == *base) {
                     return Err(ApiError::new(403,"FORBIDDEN","排行榜设置已更改，请重试"));
                 }
-                json_call(Verb::Post, base, "/sessions", None, Some(body)).await
+                let jpeg = body["profile"]["avatarJpeg"].as_str().map(str::to_owned);
+                let session: Session = json_call(Verb::Post, base, "/sessions", None, Some(body)).await?;
+                if let (Some(encoded), Some(portrait)) = (jpeg, &session.player.avatar) {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    if let Ok(bytes) = STANDARD.decode(encoded) {
+                        super::with(|s| {
+                            if s.settings.server == *base && s.settings.consent && s.settings.share_avatar {
+                                s.portraits.insert(&portrait.hash, &bytes);
+                            }
+                        });
+                    }
+                }
+                Ok(session)
             }
             Backend::Local(dev) => {
                 let mut local_profile = profile.clone();
@@ -357,6 +377,7 @@ impl Backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn entries(
         &self,
         token: Option<&str>,
@@ -365,10 +386,12 @@ impl Backend {
         period: &str,
         limit: u32,
         around: bool,
+        device_model: &str,
+        include_models: bool,
     ) -> Result<Leaderboard, ApiError> {
         match self {
             Backend::Remote(base) => {
-                let path = format!(
+                let mut path = format!(
                     "/games/{}/boards/{}/entries?period={}&limit={}{}",
                     encode_component(game),
                     encode_component(board),
@@ -376,9 +399,18 @@ impl Backend {
                     limit,
                     if around && token.is_some() { "&around=true" } else { "" },
                 );
-                json_call(Verb::Get, base, &path, token, None).await
+                if !device_model.is_empty() {
+                    path.push_str("&deviceModel=");
+                    path.push_str(&encode_component(device_model));
+                }
+                if include_models { path.push_str("&includeModels=1"); }
+                let result: Leaderboard = json_call(Verb::Get, base, &path, token, None).await?;
+                if !result.device_model.eq_ignore_ascii_case(device_model) {
+                    return Err(ApiError::new(409, "MODEL_UNSUPPORTED", "服务暂不支持同型号榜，请切换全部型号"));
+                }
+                Ok(result)
             }
-            Backend::Local(dev) => local::with(dev, false, |db| db.entries(token, game, board, period, limit, around, super::now_ms())),
+            Backend::Local(dev) => local::with(dev, false, |db| db.entries(token, game, board, period, limit, around, device_model, super::now_ms())),
         }
     }
 
@@ -475,6 +507,7 @@ mod tests {
             board: "classic".into(),
             value: Number::from(1280),
             achieved_at: 1,
+            device_model: String::new(),
             duration_ms: None,
             meta: None,
         };

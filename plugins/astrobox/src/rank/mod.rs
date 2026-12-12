@@ -64,9 +64,13 @@ pub struct State {
     pub profile: Option<Profile>,
     profile_at: u64,
     avatars: BTreeMap<String, Vec<u8>>,
+    portraits: avatar::Portraits,
+    board_version: u64,
 
     pub selected_game: Option<String>,
     pub selected_board: Option<String>,
+    pub device_model: String,
+    pub device_models: Vec<String>,
     pub period: String,
     pub board: Option<Leaderboard>,
     pub board_error: String,
@@ -219,6 +223,8 @@ async fn refresh() {
                 .map(|game| game.id.clone())
                 .or_else(|| packages.first().cloned());
             s.selected_board = None;
+            s.device_model.clear();
+            s.device_models.clear();
         }
         pick_board(s);
         s.root.is_some() && s.selected_board.is_some()
@@ -353,6 +359,13 @@ async fn session(ctx: Option<&Ctx>, force_new: bool) -> Result<SavedSession, Ref
             player: created.player,
         };
         s.settings.session = Some(saved.clone());
+        if let Some(board) = s.board.as_mut() {
+            for entry in &mut board.entries {
+                if entry.player.id == saved.player.id {
+                    entry.player = saved.player.clone();
+                }
+            }
+        }
         saved
     });
     save_settings();
@@ -442,6 +455,7 @@ async fn on_sync(message: &Message, scores: Vec<protocol::WatchScore>, progress:
             board: score.board.clone(),
             value: score.value.clone(),
             achieved_at: score.at,
+            device_model: message.device_model.clone(),
             duration_ms: score.dur,
             meta: score.meta.clone(),
         })
@@ -563,11 +577,11 @@ async fn on_board(message: &Message, board: &str, period: &str, limit: u32, arou
     } else {
         None
     };
-    let mut result = backend().entries(token.as_deref(), game, board, period, limit, around).await;
+    let mut result = backend().entries(token.as_deref(), game, board, period, limit, around, &message.device_model, false).await;
     if let (Err(error), Some(_)) = (&result, &token) {
         if error.status == 401 {
             let retry = session(Some(&ctx), true).await.ok().map(|saved| saved.token);
-            result = backend().entries(retry.as_deref(), game, board, period, limit, around).await;
+            result = backend().entries(retry.as_deref(), game, board, period, limit, around, &message.device_model, false).await;
         }
     }
     let leaderboard = match result {
@@ -605,7 +619,7 @@ async fn on_board(message: &Message, board: &str, period: &str, limit: u32, arou
         wanted.truncate(MAX_AVATARS_PER_BOARD);
     }
     let me = leaderboard.me.as_ref().map(|me| (me.rank, me.value.clone()));
-    let text = protocol::board_result(&message.id, board, period, leaderboard.total, &rows, me, wanted.len());
+    let text = protocol::board_result(&message.id, board, period, &leaderboard.device_model, leaderboard.total, &rows, me, wanted.len());
     reply(game, text).await;
     for hash in wanted {
         if let Some(bytes) = fetch_avatar(&hash).await {
@@ -618,14 +632,59 @@ async fn on_board(message: &Message, board: &str, period: &str, limit: u32, arou
 
 // ───────────────────────────── 插件页面 ─────────────────────────────
 
+// 先呈现成绩，头像按当前榜单分批补齐。只取当前服务的 JPEG，不向外链发送会话。
+fn load_portraits() {
+    let Backend::Remote(base) = backend() else { return };
+    let (version, missing) = with(|s| {
+        let mut missing = Vec::new();
+        let mut add = |player: &api::Player| {
+            if let Some(a) = &player.avatar {
+                if avatar::is_portrait(&a.hash) && s.portraits.get(&a.hash).is_none() && !missing.contains(&a.hash) {
+                    missing.push(a.hash.clone());
+                }
+            }
+        };
+        if let Some(saved) = &s.settings.session {
+            if s.settings.consent && s.settings.share_avatar && !s.settings.hidden { add(&saved.player); }
+        }
+        if let Some(board) = &s.board {
+            for entry in &board.entries { add(&entry.player); }
+        }
+        (s.board_version, missing)
+    });
+    if missing.is_empty() || !visible() { return; }
+    wit_bindgen::spawn(async move {
+        let current = || with(|s| s.root.is_some() && s.board_version == version && s.settings.server == base);
+        for pair in missing.chunks(2) {
+            if !current() { break; }
+            let (one, two) = futures_util::future::join(avatar::download(&base, &pair[0]), async {
+                match pair.get(1) {
+                    Some(hash) => avatar::download(&base, hash).await,
+                    None => None,
+                }
+            }).await;
+            if !current() { break; }
+            let changed = with(|s| {
+                let mut changed = false;
+                for (hash, bytes) in pair.iter().zip([one, two]) {
+                    if let Some(bytes) = bytes { changed |= s.portraits.insert(hash, &bytes); }
+                }
+                changed
+            });
+            if changed { render(); }
+        }
+    });
+}
+
 async fn load_board() {
     let target = with(|s| {
         let game = s.selected_game.clone()?;
         let board = s.selected_board.clone()?;
         s.loading_board = true;
-        Some((game, board, s.period.clone()))
+        s.board_version += 1;
+        Some((game, board, s.period.clone(), s.device_model.clone(), s.board_version))
     });
-    let Some((game, board, period)) = target else { return };
+    let Some((game, board, period, model, version)) = target else { return };
     render();
     let token = if with(|s| s.settings.consent) {
         match session(None, false).await {
@@ -633,18 +692,29 @@ async fn load_board() {
             Err(e) => { notify(e.message, Tone::Error); None }
         }
     } else { None };
-    let result = backend().entries(token.as_deref(), &game, &board, &period, 50, false).await;
+    let result = backend().entries(token.as_deref(), &game, &board, &period, 50, false, &model, true).await;
+    if with(|s| s.board_version != version) { return; }
     with(|s| {
         s.loading_board = false;
         // 等待期间用户换了选择：丢弃旧结果。
         if s.selected_game.as_deref() != Some(game.as_str())
             || s.selected_board.as_deref() != Some(board.as_str())
             || s.period != period
+            || s.device_model != model
         {
             return;
         }
         match result {
-            Ok(leaderboard) => {
+            Ok(mut leaderboard) => {
+                s.device_models = std::mem::take(&mut leaderboard.device_models);
+                if !model.is_empty() && !s.device_models.contains(&model) {
+                    s.device_models.push(model.clone());
+                }
+                if let Some(saved) = &mut s.settings.session {
+                    if let Some(mine) = leaderboard.entries.iter().find(|e| e.me && e.player.id == saved.player.id) {
+                        saved.player = mine.player.clone();
+                    }
+                }
                 s.board = Some(leaderboard);
                 s.board_error.clear();
             }
@@ -655,6 +725,7 @@ async fn load_board() {
         }
     });
     render();
+    load_portraits();
 }
 
 async fn load_profile() {
@@ -705,6 +776,9 @@ async fn delete_my_data() {
     match backend().delete_me(&saved.token).await {
         Ok(()) => {
             with(|s| {
+                s.board_version += 1;
+                s.loading_board = false;
+                s.portraits.clear();
                 s.settings.session = None;
                 s.settings.consent = false;
                 s.settings.hidden = false;
@@ -752,6 +826,8 @@ pub(super) async fn on_ui(id: &str, event: ui::Event, payload: &str) {
             with(|s| {
                 s.selected_game = Some(value);
                 s.selected_board = None;
+                s.device_model.clear();
+                s.device_models.clear();
                 s.board = None;
                 s.board_error.clear();
                 pick_board(s);
@@ -763,9 +839,24 @@ pub(super) async fn on_ui(id: &str, event: ui::Event, payload: &str) {
             let value = event_text(payload);
             with(|s| {
                 s.selected_board = Some(value);
+                s.device_model.clear();
+                s.device_models.clear();
                 s.board = None;
                 pick_board(s);
             });
+            render();
+            schedule(TIMER_BOARD, 1);
+        }
+        ("model-select", ui::Event::Change) => {
+            let value = event_text(payload);
+            let Some(model) = value.strip_prefix("model:") else { return };
+            if !with(|s| {
+                if model == s.device_model || (!model.is_empty() && !s.device_models.iter().any(|m| m == model)) { return false; }
+                s.device_model = model.into();
+                s.board = None;
+                s.board_error.clear();
+                true
+            }) { return; }
             render();
             schedule(TIMER_BOARD, 1);
         }
@@ -801,6 +892,8 @@ async fn on_click(id: &str) {
         }
         "avatar-update" | "avatar-remove" if with(|s| s.settings.consent) => {
             with(|s| {
+                s.board_version += 1;
+                s.loading_board = false;
                 s.settings.share_avatar = id == "avatar-update";
                 s.settings.session = None;
             });
@@ -831,7 +924,12 @@ async fn on_click(id: &str) {
                 return notify("服务地址应为 https://… 或 local", Tone::Error);
             }
             with(|s| {
+                s.board_version += 1;
+                s.loading_board = false;
+                s.portraits.clear();
                 s.settings.server = input;
+                s.device_model.clear();
+                s.device_models.clear();
                 s.settings.session = None;
                 s.settings.consent = false;
                 s.settings.hidden = false;
@@ -911,7 +1009,13 @@ pub(super) fn open(root: String) {
     schedule(TIMER_REFRESH, 1);
 }
 
-pub(super) fn close() { with(|s| s.root = None); }
+pub(super) fn close() {
+    with(|s| {
+        s.root = None;
+        s.board_version += 1;
+        s.loading_board = false;
+    });
+}
 
 #[cfg(test)]
 mod tests {

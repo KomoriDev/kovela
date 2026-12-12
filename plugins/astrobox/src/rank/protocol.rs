@@ -42,6 +42,7 @@ pub enum Request {
 pub struct Message {
     pub id: String,
     pub game: String,
+    pub device_model: String,
     pub request: Request,
 }
 
@@ -147,7 +148,13 @@ pub fn parse(raw: &str) -> Parsed {
         // 下行类型（welcome、avatar……）或者未知类型：不是发给插件的请求。
         _ => return Parsed::NotOurs,
     };
-    Parsed::Ok(Message { id: id.into(), game: game.into(), request })
+    let device_model = match map.get("deviceModel") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if s.chars().count() <= 64 && !s.chars().any(char::is_control) =>
+            s.split_whitespace().collect::<Vec<_>>().join(" "),
+        _ => return bad("设备型号不合法"),
+    };
+    Parsed::Ok(Message { id: id.into(), game: game.into(), device_model, request })
 }
 
 fn parse_sync(map: &Map<String, Value>) -> Result<Request, &'static str> {
@@ -376,6 +383,7 @@ pub fn board_result(
     id: &str,
     board: &str,
     period: &str,
+    device_model: &str,
     total: u64,
     rows: &[Row],
     me: Option<(u64, Number)>,
@@ -386,6 +394,7 @@ pub fn board_result(
         let mut map = envelope(id, "board-result");
         map.insert("board".into(), json!(board));
         map.insert("period".into(), json!(period));
+        if !device_model.is_empty() { map.insert("deviceModel".into(), json!(device_model)); }
         map.insert("total".into(), json!(total));
         let entries: Vec<Value> = rows[..count]
             .iter()
@@ -463,13 +472,14 @@ mod tests {
     #[test]
     fn parses_sync() {
         let raw = json!({
-            "ar":1,"id":"abcdefgh12","type":"sync","game":GAME,
+            "ar":1,"id":"abcdefgh12","type":"sync","game":GAME,"deviceModel":"  Xiaomi  Band 10 ",
             "scores":[{"cid":"m4x1c0z9a8s7d6f5","board":"classic","value":1280,"at":1764254400000u64,"dur":1000,"meta":{"f":1}}],
             "progress":{"base":3,"data":{"level":12},"at":5}
         })
         .to_string();
         let Parsed::Ok(message) = parse(&raw) else { panic!() };
         let Request::Sync { scores, progress } = message.request else { panic!() };
+        assert_eq!(message.device_model, "Xiaomi Band 10");
         assert_eq!(scores[0].value, Number::from(1280));
         assert_eq!(scores[0].dur, Some(1000));
         assert_eq!(progress, Some(WatchProgress { base: 3, data: Some((json!({"level":12}), 5)) }));
@@ -514,10 +524,11 @@ mod tests {
                 me: rank == 2,
             })
             .collect();
-        let text = board_result("abcdefgh12", "classic", "all", 532, &rows, Some((2, Number::from(2000))), 0);
+        let text = board_result("abcdefgh12", "classic", "all", "小米手环 10", 532, &rows, Some((2, Number::from(2000))), 0);
         assert!(text.len() <= 4096);
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["entries"][1]["me"], 1);
+        assert_eq!(value["deviceModel"], "小米手环 10");
         assert_eq!(value["entries"][0]["n"].as_str().unwrap().chars().count(), 16);
     }
 

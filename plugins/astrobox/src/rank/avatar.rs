@@ -1,6 +1,8 @@
 //! Only send a re-encoded thumbnail, never the account's original URL or metadata.
 use super::net::{self, Verb};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use image::{ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use std::{io::Cursor, time::Duration};
 use url::{Host, Url};
@@ -43,6 +45,41 @@ pub(super) async fn fetch(raw: &str) -> Option<String> {
     thumbnail(&result.body)
 }
 
+// AstroBox 的 Image 读取 content。缩略图走插件网络层，不依赖 WebView 访问外链。
+#[derive(Default)]
+pub(super) struct Portraits(BTreeMap<String, String>);
+
+impl Portraits {
+    pub fn get(&self, hash: &str) -> Option<&str> {
+        self.0.get(hash).map(String::as_str)
+    }
+
+    pub fn clear(&mut self) { self.0.clear(); }
+
+    pub fn insert(&mut self, hash: &str, jpeg: &[u8]) -> bool {
+        if jpeg.len() > 10 * 1024 || !jpeg.starts_with(&[0xff, 0xd8, 0xff])
+            || format!("{:x}", Sha256::digest(jpeg)) != hash {
+            return false;
+        }
+        if self.0.len() >= 96 && !self.0.contains_key(hash) {
+            self.0.pop_first();
+        }
+        self.0.insert(hash.into(), format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)));
+        true
+    }
+}
+
+pub(super) fn is_portrait(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(super) async fn download(base: &str, hash: &str) -> Option<Vec<u8>> {
+    if !is_portrait(hash) { return None; }
+    let path = format!("/avatars/{hash}.jpg");
+    let result = net::send(Verb::Get, base, &path, &[], None, Duration::from_secs(5)).await.ok()?;
+    (result.status == 200).then_some(result.body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +100,15 @@ mod tests {
         let img = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((img.width(), img.height()), (96,96));
         assert!(thumbnail(b"not an image").is_none());
+        let hash = format!("{:x}", Sha256::digest(&jpeg));
+        let mut cache = Portraits::default();
+        assert!(is_portrait(&hash));
+        assert!(!is_portrait(&hash[..8]));
+        assert!(!cache.insert(&"0".repeat(64), &jpeg));
+        assert!(cache.insert(&hash, &jpeg));
+        assert_eq!(cache.get(&hash).unwrap(), format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)));
+        assert!(cache.get(&"0".repeat(64)).is_none());
+        cache.clear();
+        assert!(cache.get(&hash).is_none());
     }
 }

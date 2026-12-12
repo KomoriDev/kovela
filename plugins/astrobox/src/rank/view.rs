@@ -54,10 +54,16 @@ fn button(label: &str, event: &str, primary: bool) -> ui::Element {
     }
 }
 
-fn avatar(url: Option<&str>, name: &str, size: u32) -> ui::Element {
-    match url.filter(|url| url.starts_with("https://") || url.starts_with("http://")) {
-        Some(url) => el(ui::ElementType::Image, None)
-            .prop("src", url)
+fn avatar(s: &State, image: Option<&super::api::Avatar>, name: &str, size: u32) -> ui::Element {
+    let source = image.and_then(|a| {
+        if s.settings.is_local() && a.url.starts_with("https://") {
+            Some(a.url.as_str())
+        } else {
+            s.portraits.get(&a.hash)
+        }
+    });
+    match source {
+        Some(url) => el(ui::ElementType::Image, Some(url))
             .prop("alt", name)
             .width(size)
             .height(size)
@@ -89,10 +95,11 @@ fn header(s: &State) -> ui::Element {
 
 fn profile_row(s: &State) -> ui::Element {
     let name = s.profile.as_ref().map(|v| v.name.as_str()).unwrap_or("读取账号中…");
-    let url = s.settings.session.as_ref().and_then(|v| v.player.avatar.as_ref()).map(|a| a.url.as_str());
+    let image = s.settings.session.as_ref().filter(|_| s.settings.share_avatar && !s.settings.hidden)
+        .and_then(|v| v.player.avatar.as_ref());
     let status = if s.settings.hidden { "已隐藏" } else if s.settings.is_local() { "本地模式" } else { "已开启" };
     theme::row(10)
-        .child(avatar(url, name, 32))
+        .child(avatar(s, image, name, 32))
         .child(theme::body(name).flex_grow(1.0).min_width(0))
         .child(theme::chip(status))
 }
@@ -114,7 +121,7 @@ fn consent_card(s: &State) -> ui::Element {
     let mut body = card()
         .child(text("公开你的昵称和成绩", 16, color::ON_SURFACE))
         .child(text(
-            "开启后将上传 AstroBox 账号标识和成绩。官网和分享图会公开昵称、成绩及可选头像。可在设置中隐藏或删除；换机或卸载后可能无法管理原成绩。",
+            "开启后将上传 AstroBox 账号标识、设备型号和成绩。官网和分享图会公开昵称、型号、成绩及可选头像。可在设置中隐藏或删除；换机或卸载后可能无法管理原成绩。",
             13,
             color::MUTED,
         ));
@@ -151,6 +158,13 @@ fn selectors(s: &State) -> Option<ui::Element> {
             }
             block = block.child(boards);
         }
+        let mut models = theme::select("设备型号", "model-select")
+            .prop("value", &format!("model:{}", s.device_model))
+            .child(el(ui::ElementType::Option, Some("全部型号")).prop("value", "model:"));
+        for model in &s.device_models {
+            models = models.child(el(ui::ElementType::Option, Some(model)).prop("value", &format!("model:{model}")));
+        }
+        block = block.child(models);
         let periods = game
             .boards
             .iter()
@@ -216,15 +230,20 @@ fn board_card(s: &State) -> ui::Element {
         return body.child(text("还没有人上榜", 13, color::MUTED));
     }
     for entry in &board.entries {
-        let url = entry.player.avatar.as_ref().map(|a| a.url.as_str());
+        let mut player = column(2).flex_grow(1.0).min_width(0)
+            .child(text(&entry.player.name, 14, color::ON_SURFACE));
+        if s.device_model.is_empty() {
+            let model = if entry.device_model.is_empty() { "型号未知" } else { &entry.device_model };
+            player = player.child(text(model, 12, color::MUTED));
+        }
         let line = row(8)
             .width_full()
             .padding(6)
             .radius(12)
             .bg(if entry.me { color::ME } else { color::SURFACE })
             .child(rank_badge(entry.rank))
-            .child(avatar(url, &entry.player.name, 28))
-            .child(text(&entry.player.name, 14, color::ON_SURFACE).flex_grow(1.0).min_width(0))
+            .child(avatar(s, entry.player.avatar.as_ref(), &entry.player.name, 28))
+            .child(player)
             .child(text(&format::score(&entry.value, &board.board.format, unit), 14, color::ON_SURFACE).flex_shrink(0.0));
         body = body.child(line);
     }
