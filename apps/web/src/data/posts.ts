@@ -45,17 +45,43 @@ export function formatDate(iso: string): string {
 }
 
 export type Block =
-  | { type: "p"; text: string }
+  | { type: "p"; inlines: Inline[] }
   | { type: "h2"; text: string; id: string; index: number }
   | { type: "h3"; text: string; id: string }
-  | { type: "quote"; text: string }
+  | { type: "quote"; inlines: Inline[] }
   | { type: "game"; id: string }
   | { type: "image"; src: string; alt: string };
 
+/** A run of paragraph text; `href` makes it a link. */
+export interface Inline {
+  text: string;
+  href?: string;
+  /** Whether the link leaves the site (opens in a new tab). */
+  external?: boolean;
+}
+
+const LINK = /\[([^\]]+)\]\(([^)\s]+)\)/g;
+
+/** Splits `[text](url)` links out of a paragraph; unsafe URLs stay plain text. */
+function parseInlines(text: string): Inline[] {
+  const inlines: Inline[] = [];
+  let last = 0;
+  for (const match of text.matchAll(LINK)) {
+    const [whole, label, href] = match as unknown as [string, string, string];
+    const external = /^https?:\/\//i.test(href);
+    if (!external && !/^\/(?!\/)/.test(href) && !href.startsWith("#")) continue;
+    if (match.index > last) inlines.push({ text: text.slice(last, match.index) });
+    inlines.push({ text: label, href, external });
+    last = match.index + whole.length;
+  }
+  if (last < text.length) inlines.push({ text: text.slice(last) });
+  return inlines;
+}
+
 /**
  * Parses the small Markdown subset the blog uses: paragraphs, `##`/`###`
- * headings, `>` quotes, `![alt](src)` images and `::game <id>` embeds.
- * Text stays plain so nothing is rendered as HTML.
+ * headings, `>` quotes, `[text](url)` links, `![alt](src)` images and
+ * `::game <id>` embeds. Nothing is rendered as raw HTML.
  */
 export function parseBody(source: string): Block[] {
   const blocks: Block[] = [];
@@ -75,14 +101,20 @@ export function parseBody(source: string): Block[] {
     } else if (image) blocks.push({ type: "image", alt: image[1]!, src: image[2]! });
     else if (game) blocks.push({ type: "game", id: game[1]! });
     else if (chunk.startsWith(">"))
-      blocks.push({ type: "quote", text: chunk.replace(/^>\s?/gm, "").replace(/\n/g, "") });
-    else blocks.push({ type: "p", text: chunk.replace(/\n/g, "") });
+      blocks.push({
+        type: "quote",
+        inlines: parseInlines(chunk.replace(/^>\s?/gm, "").replace(/\n/g, "")),
+      });
+    else blocks.push({ type: "p", inlines: parseInlines(chunk.replace(/\n/g, "")) });
   }
   return blocks;
 }
 
 /** Reading time at roughly 400 CJK characters per minute. */
 export function readingMinutes(source: string): number {
-  const chars = source.replace(/^::.*$/gm, "").replace(/[\s#>]/g, "").length;
+  const chars = source
+    .replace(/^::.*$/gm, "")
+    .replace(LINK, "$1")
+    .replace(/[\s#>]/g, "").length;
   return Math.max(1, Math.round(chars / 400));
 }

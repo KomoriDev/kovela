@@ -205,9 +205,21 @@ onBeforeUnmount(() => (alive = false));
           </template>
 
           <template v-for="(block, bIndex) in section.blocks" :key="`${sIndex}-${bIndex}`">
-            <p v-if="block.type === 'p'" :class="{ lead: sIndex === 0 && bIndex === 0 }">{{ block.text }}</p>
+            <p v-if="block.type === 'p'" :class="{ lead: sIndex === 0 && bIndex === 0 }">
+              <template v-for="(run, rIndex) in block.inlines" :key="rIndex">
+                <a v-if="run.external" :href="run.href" target="_blank" rel="noopener noreferrer">{{ run.text }}</a>
+                <RouterLink v-else-if="run.href" :to="run.href">{{ run.text }}</RouterLink>
+                <template v-else>{{ run.text }}</template>
+              </template>
+            </p>
             <blockquote v-else-if="block.type === 'quote'" class="pull" data-reveal>
-              <p>{{ block.text }}</p>
+              <p>
+                <template v-for="(run, rIndex) in block.inlines" :key="rIndex">
+                  <a v-if="run.external" :href="run.href" target="_blank" rel="noopener noreferrer">{{ run.text }}</a>
+                  <RouterLink v-else-if="run.href" :to="run.href">{{ run.text }}</RouterLink>
+                  <template v-else>{{ run.text }}</template>
+                </template>
+              </p>
             </blockquote>
             <figure v-else-if="block.type === 'image'" class="img-fig" data-reveal>
               <img :src="block.src" :alt="block.alt" loading="lazy" />
@@ -448,6 +460,21 @@ onBeforeUnmount(() => (alive = false));
 .prose p {
   margin: 0 0 1.35em;
   text-align: justify;
+}
+.prose p a {
+  color: var(--fg);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent, var(--brand-a)) 55%, transparent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.28em;
+  transition:
+    color 0.3s,
+    text-decoration-color 0.3s;
+}
+.prose p a:hover {
+  color: var(--accent, var(--brand-a));
+  text-decoration-color: currentColor;
 }
 .prose p.lead {
   color: var(--fg);
