@@ -980,3 +980,57 @@ test('console: a transfer invalidates old receipts and never double-counts a sal
   assert.equal((await admin('overview')).sales.find(s=>s.label==='累计').n,1);
   assert.equal(JSON.stringify(await admin('audit')).includes(codes[0]),false);
 });
+
+test('history backfill is idempotent, retains zero-price orders and never delivers purchases', async t => {
+  const { db, env } = await fixture(t);
+  env.ADMIN_KEY = 'e'.repeat(64);
+  await migrateAll(db);
+  const timestamp = Date.parse('2026-09-13T00:00:00+08:00') / 1000;
+  await db.prepare('INSERT INTO purchases(order_no,buyer_id,plan_id,payment_status,updated_at,recorded_at) VALUES(?,?,?,2,1,1)')
+    .bind(orderNo, buyer, plan).run();
+  const history = [orders[orderNo], orders[bundleNo], orders[redeemedNo]].map(o => ({
+    ...o, create_time: timestamp, user_name: '玩家', remark: '测试订单', address_phone: 'private-phone',
+  }));
+  const sent: string[] = [];
+  const worker = createWorker(async (url, init) => {
+    const params = JSON.parse(JSON.parse(String(init?.body)).params);
+    if (String(url).endsWith('/send-msg')) {
+      sent.push(params.recipient);
+      return Response.json({ec:200, data:{}});
+    }
+    const list = params.page === 1 ? history.slice(0, 2) : params.page === 2 ? history.slice(2) : history.slice(0, 1);
+    return Response.json({ec:200, data:{list, total_page:2, total_count:3}});
+  });
+  async function admin(action:string, body:unknown={}, status=200) {
+    const response=await worker.fetch(new Request(env.PUBLIC_ORIGIN+'/api/admin/'+action,{
+      method:'POST',headers:{Authorization:`Bearer ${env.ADMIN_KEY}`,'Content-Type':'application/json'},body:JSON.stringify(body),
+    }),env);
+    const result=await response.json();
+    assert.equal(response.status,status,JSON.stringify(result));
+    return result;
+  }
+  await admin('syncStart',{kind:'missing'});
+  assert.deepEqual(await db.prepare('SELECT amount_cents,recorded_at FROM purchases WHERE order_no=?').bind(orderNo).first(),{amount_cents:500,recorded_at:1});
+  await admin('syncStart',{kind:'orders'});
+  await admin('syncPause',{kind:'orders'});
+  await admin('syncStep');
+  assert.equal((await admin('syncInfo')).orders,2);
+  await admin('syncStart',{kind:'orders',resume:true});
+  const report = await admin('revenue',{start:timestamp,end:timestamp+86400});
+  assert.equal(report.current.cents,1500);
+  assert.equal(report.current.free,1);
+  assert.equal(report.current.estimated,0);
+  assert.equal(report.cohorts.repeat_buyers,1);
+  assert.equal(report.products.reduce((sum,row)=>sum+row.cents,0),1500,'bundle is counted once');
+  const detail=await admin('detail',{orderNo});
+  assert.equal(detail.purchase.remark,'测试订单');
+  assert.equal(JSON.stringify(detail).includes('private-phone'),false);
+  for (const table of ['entitlements','outbox']) assert.equal(await db.prepare(`SELECT count(*) n FROM ${table}`).first('n'),0);
+  assert.equal(await db.prepare('SELECT count(*) n FROM purchases').first('n'),1);
+  assert.deepEqual(sent,[]);
+  const message={buyerId:buyer,id:crypto.randomUUID(),content:'售后确认',orderNo,confirmed:true};
+  await admin('supportSend',{...message,buyerId:'f'.repeat(32)},404);
+  await admin('supportSend',message);
+  await admin('supportSend',message,409);
+  assert.deepEqual(sent,[buyer]);
+});

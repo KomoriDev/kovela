@@ -126,7 +126,7 @@ onMounted(() => load());
     <template v-if="summary">
       <div class="metrics">
         <div class="card" v-for="s in sales" :key="s.label">
-          <span class="muted">{{ s.label }}入库 · {{ s.n }} 单</span
+          <span class="muted">{{ s.label }}实付 · {{ s.n }} 单</span
           ><strong>{{ s.n && !s.known ? "未知" : money(s.cents) }}</strong
           ><small v-if="s.known !== s.n"
             >另有 {{ s.n - s.known }} 单金额未知</small
@@ -159,7 +159,7 @@ onMounted(() => load());
           ><span>{{ bars.at(-1)?.label }}</span>
         </div>
         <p class="muted">
-          按订单首次入库统计，历史记录以迁移前最后更新时间估算。金额仅合计已知订单，不含自用与赠送。
+          按爱发电订单创建时间统计，未同步时间的记录按入库时间估算。实付不含未知金额、自用和赠送，不代表税后到账。
         </p>
       </div>
       <div class="metrics">

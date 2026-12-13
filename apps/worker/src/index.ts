@@ -4,6 +4,8 @@ import { adminRankGames, saveRankGame } from "./rank-catalog";
 import { HttpError, digest, randomToken } from "./http";
 import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
+import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders } from './afdian-sync';
+import { creatorData, sendSupport } from './creator';
 import AfdianService, {
   AfdianError,
   verifyWebhookSignature,
@@ -383,6 +385,13 @@ function matchesProduct(order: AfdianOrder, product: ProductConfig): boolean {
   );
 }
 
+function identifyProducts(products: ProductConfig[], order: AfdianOrder) {
+  return products.filter(product => matchesProduct(order, product)).map(product => {
+    const edition = orderEdition(order, product)?.edition.id ?? null;
+    return {id:product.productId,name:productLabel(product,edition),edition};
+  });
+}
+
 function requireString(
   body: Record<string, unknown>,
   field: string,
@@ -495,6 +504,7 @@ export function createWorker(
     order: AfdianOrder,
     purchased: ProductConfig[],
     source = '订单核验通过',
+    verified = true,
   ) {
     const anchor = purchased[0];
     if (!anchor) return;
@@ -522,6 +532,7 @@ export function createWorker(
         now(),
         Math.round(Number(order.total_amount)*100),now(),
       ),
+      ...(verified ? orderSnapshot(env.DB,order,identifyProducts(purchased,order)) : []),
       env.DB.prepare('INSERT INTO order_events(order_no,at,event) VALUES(?,?,?)').bind(order.out_trade_no,now(),source),
       // 型号只在还没签发时随订单刷新：已签发的令牌里写死了型号，库里要与之一致。
       ...purchased.map((product, index) =>
@@ -567,9 +578,18 @@ export function createWorker(
     let backfilled = 0;
     try {
       for (let page = 1; page <= RECONCILE_PAGES && remaining > 0; page += 1) {
-        const orders = await api.listOrders(page);
+        const {list:orders} = await api.orderPage(page);
         pages += 1;
         seen += orders.length;
+        // Reporting is independent of delivery. A malformed analytics row must not stop order reconciliation.
+        try {
+          if (await env.DB.prepare('SELECT auto_sync FROM afdian_settings WHERE id=1').first('auto_sync')) {
+            await storeOrders(env.DB, orders, o => identifyProducts(products, o));
+            await env.DB.prepare('UPDATE afdian_settings SET last_auto=unixepoch() WHERE id=1').run();
+          }
+        } catch {
+          console.error('Afdian reporting refresh failed');
+        }
         const paid = orders.filter(
           (order) =>
             /^\d{16,32}$/.test(order.out_trade_no) &&
@@ -919,8 +939,22 @@ export function createWorker(
         await reconcileOrders(env, provider(env, ctx), products);
         return { ok: true };
       case "probe":
-        await provider(env, ctx).listOrders(1);
+        await provider(env, ctx).orderPage(1);
         return { ok: true };
+      case 'syncStart':
+      case 'syncStep': {
+        const api = provider(env,ctx);
+        if (action==='syncStart') await startImport(db,text(b.kind),b.resume===true);
+        await importStep(db,api,products,o=>identifyProducts(products,o));
+        return {ok:true};
+      }
+      case 'supportSend': {
+        await limit(env,'support-send',10,60);
+        return sendSupport(db,provider(env,ctx),b);
+      }
+      case 'syncInfo': case 'syncPause': case 'syncSettings': case 'buyers': case 'buyer':
+      case 'buyerNote': case 'plans': case 'revenue': case 'replySave': case 'replyRemove':
+        return creatorData(env,action,b,products,o=>identifyProducts(products,o));
       case "recheck":
       case "diagnosis": {
         const orderNo = requireString(b, "orderNo", /^\d{16,32}$/);
@@ -1266,6 +1300,7 @@ export function createWorker(
                   !skuBound(product) && matchesProduct(fallback, product),
               ),
               '爱发电 Webhook 签名核验通过',
+              false,
             );
         } else if (!(
           error instanceof HttpError && error.code === "ORDER_NOT_ELIGIBLE"
@@ -1842,11 +1877,12 @@ export function createWorker(
             now(),
           ),
         ]);
-        // 补单放在最后：它最容易被爱发电抖动打中，失败了也不该连累私信重试和
-        // 清理，15 分钟后的下一轮会接着补。wrangler.jsonc 的两个触发器靠
-        // event.cron 区分：不是「每分钟」的那个就是补单。
-        if ((event.cron ?? "").trim() !== OUTBOX_CRON)
-          await reconcileOrders(env, api, catalog(env));
+        const products = catalog(env);
+        if ((event.cron ?? '').trim() !== OUTBOX_CRON) {
+          await reconcileOrders(env, api, products);
+          await scheduleImport(env.DB);
+        }
+        await importStep(env.DB, api, products, order => identifyProducts(products, order));
       } finally {
         await ctx.stop();
       }

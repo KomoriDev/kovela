@@ -19,8 +19,20 @@ export interface AfdianOrder {
   plan_id: string;
   status: number;
   total_amount: string;
+  create_time?: number | string;
+  user_name?: string;
+  plan_title?: string;
+  remark?: string;
+  show_amount?: string | number;
+  discount?: string | number;
+  redeem_id?: string;
   // 爱发电的型号明细还带 name（型号名称）、pic 等；型号匹配会用到 name。
-  sku_detail?: { sku_id: string; count: number; name?: string }[];
+  sku_detail?: {
+    sku_id: string;
+    count: number;
+    name?: string;
+    price?: string | number;
+  }[];
 }
 export class AfdianError extends Error {
   constructor(
@@ -48,7 +60,8 @@ function normalizeOrder(value: unknown): AfdianOrder | null {
   const { sku_detail: rawSku, ...order } = value as Record<string, unknown>;
   const status = Number(order.status);
   const totalAmount =
-    typeof order.total_amount === "number" && Number.isFinite(order.total_amount)
+    typeof order.total_amount === "number" &&
+    Number.isFinite(order.total_amount)
       ? order.total_amount.toFixed(2)
       : order.total_amount;
   if (
@@ -66,10 +79,27 @@ function normalizeOrder(value: unknown): AfdianOrder | null {
     total_amount: totalAmount,
     // 型号明细只接受数组：校验订单商品时要按 sku 过滤，格式不对就当没有。
     ...(Array.isArray(rawSku)
-      ? { sku_detail: rawSku as AfdianOrder["sku_detail"] }
+      ? { sku_detail: rawSku.filter(record) }
       : {}),
   } as unknown as AfdianOrder;
 }
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function resultPage(data: unknown, page: number) {
+  if (!record(data) || !Array.isArray(data.list))
+    throw new AfdianError("UPSTREAM_SCHEMA");
+  const pages = Number(data.total_page),
+    total = Number(data.total_count);
+  return {
+    list: data.list.filter(record),
+    size: data.list.length,
+    total: Number.isSafeInteger(total) && total >= 0 ? total : null,
+    more: data.list.length > 0 && (Number.isSafeInteger(pages) ? page < pages : data.list.length >= 20),
+  };
+}
+
 export interface AfdianConfig {
   userId: string;
   token: string;
@@ -171,18 +201,35 @@ export default class AfdianService extends Service {
     return normalized;
   }
 
-  // 按订单创建时间倒序分页，第 1 页是最新的一页；爱发电没有按时间区间筛选的
-  // 参数，补单只能从最新一页往回翻。
-  async listOrders(page: number): Promise<AfdianOrder[]> {
-    const data = await this.call("query-order", { page });
+  async orderPage(page: number) {
+    const data = resultPage(await this.call("query-order", { page }), page);
+    const list = data.list.flatMap((row) => normalizeOrder(row) ?? []);
+    return { ...data, list };
+  }
+
+  async ordersByNumber(numbers: string[]) {
+    const data = resultPage(
+      await this.call("query-order", { out_trade_no: numbers.join(",") }),
+      1,
+    );
+    return data.list
+      .flatMap((row) => normalizeOrder(row) ?? [])
+      .filter((order) => numbers.includes(order.out_trade_no));
+  }
+
+  async sponsorPage(page: number) {
+    return resultPage(await this.call("query-sponsor", { page }), page);
+  }
+
+  async plan(id: string) {
+    const response = await this.call("query-plan", { plan_id: id });
     if (
-      !data ||
-      typeof data !== "object" ||
-      !("list" in data) ||
-      !Array.isArray(data.list)
+      !record(response) ||
+      !record(response.plan) ||
+      response.plan.plan_id !== id
     )
       throw new AfdianError("UPSTREAM_SCHEMA");
-    return data.list.flatMap((item: unknown) => normalizeOrder(item) ?? []);
+    return response.plan;
   }
 
   async sendMessage(recipient: string, content: string): Promise<void> {

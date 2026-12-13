@@ -23,19 +23,31 @@ import {
   ScanSearch,
   Trophy,
   Users,
+  Cloud,
+  Wallet,
+  Contact,
+  Package,
 } from "lucide-vue-next";
 import { consoleKey } from "./admin";
 import Overview from "./components/ConsoleOverview.vue";
 import Records from "./components/ConsoleRecords.vue";
 import Delivery from "./components/ConsoleDelivery.vue";
 import Operations from "./components/ConsoleOperations.vue";
+import AfdianSync from "./components/AfdianSync.vue";
+import Buyers from "./components/AfdianBuyers.vue";
+import Plans from "./components/AfdianPlans.vue";
+import Revenue from "./components/AfdianRevenue.vue";
 
 const pages = [
   { id: "overview", title: "数据概览", icon: ChartColumn, group: "工作台" },
   { id: "health", title: "服务监控", icon: Activity },
-  { id: "orders", title: "订单管理", icon: ClipboardList, group: "交易与授权" },
+  { id: "sync", title: "账号与同步", icon: Cloud, group: "爱发电" },
+  { id: "revenue", title: "收入分析", icon: Wallet },
+  { id: "orders", title: "订单管理", icon: ClipboardList },
+  { id: "buyers", title: "赞助者与买家", icon: Contact },
+  { id: "plans", title: "商品与型号", icon: Package },
   { id: "delivery", title: "私信与补单", icon: Mail },
-  { id: "records", title: "授权与换机", icon: FileKey },
+  { id: "records", title: "授权与换机", icon: FileKey, group: "授权管理" },
   { id: "licenses", title: "许可证签发", icon: KeyRound },
   { id: "diagnosis", title: "激活诊断", icon: ScanSearch },
   { id: "vouchers", title: "兑换码", icon: Gift },
@@ -325,6 +337,10 @@ onBeforeUnmount(() => request.abort());
         />
       </KeepAlive>
       <template v-if="authenticatedKey">
+        <AfdianSync v-if="panel === 'sync'" />
+        <Revenue v-if="panel === 'revenue'" />
+        <Buyers v-if="panel === 'buyers'" />
+        <Plans v-if="panel === 'plans'" @sync="navigate('sync')" />
         <Overview
           v-if="['overview', 'health', 'audit'].includes(panel)"
           :key="panel"

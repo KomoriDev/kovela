@@ -9,6 +9,16 @@ interface Order {
   products: string;
   payment_status: number;
   buyer_id: string;
+  buyer_name: string;
+  remark: string;
+  title: string;
+  plan_id: string;
+  skus: string;
+  sale_at: number;
+  created_at: number | null;
+  show_cents: number | null;
+  discount_cents: number | null;
+  redeemed: number;
   recorded_at: number;
   updated_at: number;
   amount_cents: number | null;
@@ -133,7 +143,17 @@ function move(item: License) {
 function csv() {
   run(async () => {
     const rows = [
-      ["订单号", "买家 ID", "商品", "金额（元）", "入库时间", "付款状态"],
+      [
+        "订单号",
+        "买家 ID",
+        "昵称",
+        "商品",
+        "金额（元）",
+        "下单时间",
+        "时间来源",
+        "付款状态",
+        "订单留言",
+      ],
     ];
     const filters = params(0);
     for (let n = 0; ; n++) {
@@ -142,10 +162,13 @@ function csv() {
         rows.push([
           o.order_no,
           o.buyer_id,
+          o.buyer_name,
           o.products,
           o.amount_cents === null ? "" : (o.amount_cents / 100).toFixed(2),
-          stamp(o.recorded_at),
+          stamp(o.sale_at),
+          o.created_at ? "爱发电" : "入库估算",
           o.payment_status === 2 ? "已付款" : "未完成",
+          o.remark,
         ]);
       if (!data.more) break;
     }
@@ -219,7 +242,7 @@ onMounted(() => {
           }}
         </h2>
         <p>
-          买家 {{ detail.purchase.buyer_id }} ·
+          买家 {{ detail.purchase.buyer_name }} {{ detail.purchase.buyer_id }} ·
           {{
             detail.purchase.payment_status === 2
               ? "已付款 " + money(detail.purchase.amount_cents)
@@ -228,6 +251,27 @@ onMounted(() => {
                 : "未完成"
           }}
         </p>
+        <template v-if="!detail.purchase.order_no.includes(':')">
+          <p>
+            {{ detail.purchase.title || detail.purchase.plan_id }}
+            {{ detail.purchase.redeemed ? "· 兑换订单" : "" }}
+          </p>
+          <p v-for="sku in JSON.parse(detail.purchase.skus)" :key="sku.id">
+            {{ sku.name || sku.id }} × {{ sku.quantity ?? "—" }} · 单价
+            {{ money(sku.price) }}
+          </p>
+          <p class="muted">
+            下单 {{ stamp(detail.purchase.created_at) }} · 展示金额
+            {{ money(detail.purchase.show_cents) }} · 折扣
+            {{ money(detail.purchase.discount_cents) }}
+          </p>
+          <p v-if="detail.purchase.remark" style="white-space: pre-wrap">
+            订单留言：{{ detail.purchase.remark }}
+          </p>
+          <p v-if="!detail.items.length" class="muted">
+            仅同步订单数据，没有本地授权记录。
+          </p>
+        </template>
         <p class="muted">
           入库 {{ stamp(detail.purchase.recorded_at) }} · 最近更新
           {{ stamp(detail.purchase.updated_at) }}
@@ -329,7 +373,7 @@ onMounted(() => {
           <input
             v-model.trim="form.query"
             aria-label="搜索"
-            placeholder="订单号 / 买家 ID / 设备码 / 许可证编号"
+            placeholder="订单号 / 昵称 / 留言 / 买家 ID / 设备码"
           /><select
             v-model="form.filter"
             aria-label="商品"
@@ -354,11 +398,12 @@ onMounted(() => {
           </select>
         </div>
         <div class="row">
-          <label>入库起始<input type="date" v-model="form.from" /></label
-          ><label>入库截止<input type="date" v-model="form.to" /></label
+          <label>下单起始<input type="date" v-model="form.from" /></label
+          ><label>下单截止<input type="date" v-model="form.to" /></label
           ><label
             >授权状态<select v-model="form.state">
               <option value="">全部</option>
+              <option value="unknown" v-if="orders">金额未知</option>
               <option
                 v-for="k in [
                   'ready',
@@ -398,7 +443,7 @@ onMounted(() => {
                   ><th>订单号 / 买家</th>
                   <th>商品</th>
                   <th>金额</th>
-                  <th>入库时间</th></template
+                  <th>下单时间</th></template
                 ><template v-else
                   ><th>授权应用</th>
                   <th>设备</th>
@@ -412,15 +457,23 @@ onMounted(() => {
               <tr v-for="o in result.items" :key="o.license_id || o.order_no">
                 <template v-if="orders"
                   ><td>
-                    {{ o.order_no }}<br /><small>{{ mask(o.buyer_id) }}</small>
+                    {{ o.order_no }}<br /><small
+                      >{{ o.buyer_name }} {{ mask(o.buyer_id) }}</small
+                    >
                   </td>
-                  <td class="wrap">{{ o.products }}</td>
+                  <td class="wrap">
+                    {{ o.products }}<br v-if="o.remark" /><small v-if="o.remark"
+                      >留言：{{ o.remark.slice(0, 50) }}</small
+                    >
+                  </td>
                   <td>
                     {{
                       o.payment_status === 2 ? money(o.amount_cents) : "未完成"
                     }}
                   </td>
-                  <td>{{ stamp(o.recorded_at) }}</td></template
+                  <td>
+                    {{ stamp(o.sale_at) }}{{ o.created_at ? "" : "（估算）" }}
+                  </td></template
                 ><template v-else
                   ><td>{{ o.product_name }} {{ o.flagged ? "· 异常" : "" }}</td>
                   <td class="mono">{{ mask(o.device_id) }}</td>

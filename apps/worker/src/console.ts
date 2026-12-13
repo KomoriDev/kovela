@@ -4,6 +4,8 @@ import type { ProductConfig } from "@kovela/protocol";
 
 type Input = Record<string, unknown>;
 export const labels: Record<string, string> = {
+  syncStart:'同步爱发电',syncSettings:'修改同步设置',syncPause:'暂停同步',buyerNote:'保存买家备注',
+  replySave:'保存快捷回复',replyRemove:'删除快捷回复',supportSend:'发送售后私信',
   session: "管理员登录",
   licenses: "签发许可证",
   "rank/games/save": "保存榜单",
@@ -34,7 +36,7 @@ export async function audited(
       input.orderNo ??
       input.id ??
       input.batch ??
-      input.product ??
+      input.buyerId ?? input.kind ?? input.product ??
       "",
   ).slice(0, 128);
   // Never serialize the request or response: these may contain license tokens or gift codes.
@@ -183,7 +185,7 @@ export async function consoleData(
       const [sales, trend, top, licenses, recent, mail] = await db.batch([
         db
           .prepare(
-            `WITH orders AS (SELECT recorded_at,amount_cents,EXISTS(SELECT 1 FROM entitlements e WHERE e.order_no=p.order_no AND e.state='activated') active FROM purchases p WHERE payment_status=2), periods(label,since,until) AS (VALUES ('今日',?,?),('昨日',?,?),('本月',?,?),('累计',0,?)) SELECT label,count(recorded_at) n,count(amount_cents) known,coalesce(sum(amount_cents),0) cents,coalesce(sum(active),0) active FROM periods LEFT JOIN orders ON recorded_at>=since AND recorded_at<until GROUP BY label`,
+            `WITH orders AS (SELECT sale_at recorded_at,amount_cents,EXISTS(SELECT 1 FROM entitlements e WHERE e.order_no=p.order_no AND e.state='activated') active FROM sales_orders p WHERE payment_status=2), periods(label,since,until) AS (VALUES ('今日',?,?),('昨日',?,?),('本月',?,?),('累计',0,?)) SELECT label,count(recorded_at) n,count(amount_cents) known,coalesce(sum(amount_cents),0) cents,coalesce(sum(active),0) active FROM periods LEFT JOIN orders ON recorded_at>=since AND recorded_at<until GROUP BY label`,
           )
           .bind(
             today,
@@ -196,12 +198,12 @@ export async function consoleData(
           ),
         db
           .prepare(
-            `SELECT CAST((recorded_at-?)/86400 AS INTEGER) day,count(*) n,sum(amount_cents) cents,count(amount_cents) known FROM purchases WHERE payment_status=2 AND recorded_at>=? GROUP BY day ORDER BY day`,
+            `SELECT CAST((sale_at-?)/86400 AS INTEGER) day,count(*) n,sum(amount_cents) cents,count(amount_cents) known FROM sales_orders WHERE payment_status=2 AND sale_at>=? GROUP BY day ORDER BY day`,
           )
           .bind(start, start),
         db
           .prepare(
-            `SELECT product_name,count(*) n,count(*) FILTER(WHERE state='activated') active FROM entitlements JOIN purchases USING(order_no) WHERE payment_status=2 AND recorded_at>=? GROUP BY product_id,edition ORDER BY n DESC`,
+            `SELECT product_name,count(*) n,count(*) FILTER(WHERE state='activated') active FROM sale_products JOIN sales_orders USING(order_no) WHERE payment_status=2 AND sale_at>=? GROUP BY product_id,edition ORDER BY n DESC`,
           )
           .bind(start),
         db
@@ -210,7 +212,7 @@ export async function consoleData(
           )
           .bind(today, today),
         db.prepare(
-          `SELECT order_no,recorded_at,amount_cents FROM purchases WHERE payment_status=2 ORDER BY recorded_at DESC LIMIT 5`,
+          `SELECT order_no,sale_at AS recorded_at,amount_cents FROM sales_orders WHERE payment_status=2 ORDER BY sale_at DESC LIMIT 5`,
         ),
         db.prepare(queue),
       ]);
@@ -254,7 +256,7 @@ export async function consoleData(
       );
     case "orders":
     case "records": {
-      const where = `(instr(p.order_no,?1) OR instr(lower(p.buyer_id),lower(?1)) OR instr(e.device_id,?1) OR instr(e.license_id,?1)) AND (?2='' OR product_id=?2) AND (?3='' OR edition=?3) AND coalesce(recorded_at,p.updated_at)>=?4 AND coalesce(recorded_at,p.updated_at)<?5 AND (?6='' OR e.state=?6 OR (?6='flagged' AND flagged=1))`;
+      const where = `(instr(p.order_no,?1) OR instr(lower(p.buyer_id),lower(?1)) OR instr(p.buyer_name,?1) OR instr(p.remark,?1) OR instr(p.title,?1) OR instr(e.device_id,?1) OR instr(e.license_id,?1)) AND (?2='' OR product_id=?2) AND (?3='' OR edition=?3) AND p.sale_at>=?4 AND p.sale_at<?5 AND (?6='' OR e.state=?6 OR (?6='flagged' AND flagged=1) OR (?6='unknown' AND p.amount_cents IS NULL))`;
       const args = [
         query,
         filter,
@@ -265,8 +267,8 @@ export async function consoleData(
       ];
       const sql =
         action === "orders"
-          ? `SELECT p.order_no,p.buyer_id,p.payment_status,p.recorded_at,p.amount_cents,group_concat(e.product_name,'、') products FROM purchases p JOIN entitlements e USING(order_no) WHERE ${where} AND p.order_no NOT LIKE '%:%' GROUP BY p.order_no ORDER BY p.recorded_at DESC,p.order_no DESC`
-          : `SELECT e.order_no,e.product_name,e.license_id,e.state,e.device_id,e.issued_at,e.flagged FROM entitlements e JOIN purchases p USING(order_no) WHERE ${where} ORDER BY e.updated_at DESC,e.license_id`;
+          ? `SELECT p.order_no,p.buyer_id,p.buyer_name,p.remark,p.payment_status,p.created_at,p.sale_at,p.amount_cents,coalesce(group_concat(e.product_name,'、'),nullif(p.title,''),p.plan_id) products FROM sales_orders p LEFT JOIN sale_products e USING(order_no) WHERE ${where} AND p.order_no NOT LIKE '%:%' GROUP BY p.order_no ORDER BY p.sale_at DESC,p.order_no DESC`
+          : `SELECT e.order_no,e.product_name,e.license_id,e.state,e.device_id,e.issued_at,e.flagged FROM entitlements e JOIN sales_orders p USING(order_no) WHERE ${where} ORDER BY e.updated_at DESC,e.license_id`;
       const result = await list(sql, ...args);
       return {
         ...result,
@@ -282,7 +284,7 @@ export async function consoleData(
       const [purchase, items, messages, history, events] = await db.batch([
         db
           .prepare(
-            "SELECT order_no,buyer_id,payment_status,amount_cents,recorded_at,updated_at FROM purchases WHERE order_no=?",
+            "SELECT order_no,buyer_id,buyer_name,title,remark,plan_id,skus,show_cents,discount_cents,redeemed,payment_status,amount_cents,recorded_at,created_at,updated_at FROM sales_orders WHERE order_no=?",
           )
           .bind(order),
         db
