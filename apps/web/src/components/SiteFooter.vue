@@ -43,6 +43,7 @@ useGsap(root, () => {
           <RouterLink to="/rank">排行榜</RouterLink>
           <RouterLink to="/blog">博客</RouterLink>
           <RouterLink to="/about">关于</RouterLink>
+          <RouterLink to="/redeem">兑换授权</RouterLink>
           <a :href="AFDIAN_ORDERS_URL" target="_blank" rel="noopener noreferrer"
             >订单查询<span aria-hidden="true">↗</span></a
           >

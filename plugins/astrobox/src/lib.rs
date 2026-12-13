@@ -133,6 +133,7 @@ struct State {
     /// 宿主安装标识读一次就够（它属于同一份安装），避免每次重试都再要一次权限。
     host_id: Option<String>,
     service_status: ServiceStatus,
+    notices: Vec<Notice>,
     service_reason: String,
     service_check_started: bool,
     /// 后台服务检查是否在跑：同一时刻只跑一个。
@@ -405,6 +406,7 @@ fn offline_request() -> Result<String, String> {
         let local = s.offline.as_ref().ok_or("请切换到离线激活")?;
         let pending = s.pending.as_ref().ok_or("请先获取设备码")?;
         let device_id = pending.device_id.as_deref().ok_or("请先获取设备码")?;
+        if s.order_no.is_empty() { return Ok(device_id.to_owned()); }
         offline::request(&s.order_no, &local.product_id, device_id, pending.device_model.as_deref())
     })
 }
@@ -414,7 +416,9 @@ async fn copy_offline_request() {
         Ok(text) => text,
         Err(error) => { show(error); return; }
     };
+    let device_only = !text.starts_with('{');
     match clipboard::write_text(text).await {
+        Ok(()) if device_only => notify("设备码已复制，请到官网兑换授权", theme::Tone::Success),
         Ok(()) => notify("申请已复制，粘贴到爱发电私信发给创作者即可", theme::Tone::Success),
         Err(error) => show(error),
     }
@@ -636,6 +640,16 @@ fn render_offline(root: &str) {
         }
 
         if ready.is_some() {
+            if s.order_no.is_empty() {
+                if let Some(banner) = banner { page = page.child(banner); }
+                return page.child(theme::intro("兑换授权", "复制设备码，在官网输入兑换码和设备码，兑换后返回这里导入授权串。"))
+                    .child(theme::card().child(theme::label(product_name))
+                        .child(theme::field("设备码", "request-text").height(96)
+                            .prop("default-value", ready.unwrap()).prop("read-only", "true")))
+                    .child(theme::primary(theme::filled_button("复制设备码", "offline-copy"), active))
+                    .child(theme::centered(gate(theme::link("打开官网兑换页", "offline-redeem"), active)))
+                    .child(theme::primary(theme::outlined_button("已兑换，去导入", "offline-next"), active));
+            }
             page = page.child(theme::intro(
                 "把申请发给创作者",
                 "复制下面的申请，通过爱发电私信发给创作者。核对订单后，你会收到一份许可证。",
@@ -664,13 +678,13 @@ fn render_offline(root: &str) {
 
         page = page.child(theme::intro(
             "生成离线申请",
-            "连不上 Kovela 时使用：先读取手环设备码生成申请，创作者签发许可证后再导入。",
+            "购买后联系创作者签发请填写订单号；持有兑换码时请留空，读取设备码后到官网兑换。",
         ));
         if let Some(banner) = banner { page = page.child(banner); }
         page = page
             .child(theme::card()
                 .child(theme::card_header(icons::HASH, "购买信息", None))
-                .child(theme::labeled("爱发电订单号", gate(theme::field("16～32 位数字", "order-input")
+                .child(theme::labeled("爱发电订单号（兑换码用户留空）", gate(theme::field("16～32 位数字", "order-input")
                     .on(ui::Event::Blur, "order-input").prop("default-value", &s.order_no), active), None))
                 .child(theme::labeled("应用", products, None)))
             .child(device_card(&s.devices, s.selected, &s.device_note, s.scanning, active))
@@ -881,6 +895,13 @@ fn render() {
         }
         if s.service_status == ServiceStatus::Unavailable && s.service_reason_visible {
             page = page.child(theme::service_reason(&s.service_reason, ui_locked));
+        }
+        for notice in &s.notices {
+            if notice.product.is_empty() || s.handoff.as_ref().is_some_and(|h| h.product_id == notice.product)
+                || s.offers.iter().any(|offer| offer.product_id == notice.product) {
+                let body = format!("{} · {}\n{}", notice.category, notice.title, notice.content.replace("**", ""));
+                page = page.child(theme::banner(&body, theme::Tone::Info, None));
+            }
         }
         let banner = message_banner(&s.message, s.tone, working);
 
@@ -1138,17 +1159,29 @@ fn parse_response<T: serde::de::DeserializeOwned>(status: u16, bytes: &[u8]) -> 
     serde_json::from_slice(bytes).map_err(|_| "服务器响应无法识别".into())
 }
 
+#[derive(Debug, Deserialize, PartialEq)]
+struct Notice {
+    title: String,
+    content: String,
+    product: String,
+    category: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceConfig {
     verification_enabled: bool,
+    #[serde(default)]
+    notices: Vec<Notice>,
 }
 
-async fn check_service() -> Result<(), String> {
+async fn check_service() -> Result<Vec<Notice>, String> {
+    let manifest: Value = serde_json::from_str(include_str!("../manifest.json")).expect("plugin manifest");
+    let path = format!("/api/config?plugin={}", manifest["version"].as_str().unwrap_or_default());
     let reply = net::send(
         waki::Method::Get,
         server_origin(),
-        "/api/config",
+        &path,
         None,
         PROBE_CONNECT_TIMEOUT,
         PROBE_TOTAL_TIMEOUT,
@@ -1162,12 +1195,12 @@ async fn check_service() -> Result<(), String> {
     parse_service_config(reply.status, &reply.body)
 }
 
-fn parse_service_config(status: u16, bytes: &[u8]) -> Result<(), String> {
+fn parse_service_config(status: u16, bytes: &[u8]) -> Result<Vec<Notice>, String> {
     let config: ServiceConfig = parse_response(status, bytes)?;
     if !config.verification_enabled {
         return Err("购买验证尚未开放，请等待服务配置完成".into());
     }
-    Ok(())
+    Ok(config.notices)
 }
 
 fn update_service(result: Result<(), String>) -> bool {
@@ -1244,9 +1277,16 @@ fn spawn_probe(reschedule: bool) {
 }
 
 async fn probe_service() {
-    if should_probe_service() && update_service(check_service().await) {
-        render();
-    }
+    if !should_probe_service() { return; }
+    let mut changed = false;
+    let result = check_service().await.map(|notices| {
+        STATE.with(|state| {
+            let mut s = state.borrow_mut();
+            changed = notices != s.notices;
+            s.notices = notices;
+        });
+    });
+    if update_service(result) || changed { render(); }
 }
 
 fn should_probe_service() -> bool {
@@ -1788,7 +1828,7 @@ async fn on_device_message(raw: &str) {
             s.handoff.clone()
         });
         if pending.offline {
-            set_phase(&pending.id, Phase::AwaitingLicense, "已读取手环设备码，申请已生成");
+            set_phase(&pending.id, Phase::AwaitingLicense, "已读取手环设备码");
             STATE.with(|state| state.borrow_mut().tone = theme::Tone::Success);
             render();
             let has_license = STATE.with(|state| state.borrow().offline.as_ref().is_some_and(|local| local.importing && !local.license_input.trim().is_empty()));
@@ -2122,6 +2162,10 @@ fn dispatch_ui(id: &str, event: ui::Event, payload: &str) -> UiFollow {
             "cancel" => { reset_order(); return UiFollow::Refresh; },
             "refresh" => return UiFollow::Refresh,
             "offline-copy" => return UiFollow::OfflineCopy,
+            "offline-redeem" => {
+                dialog::open_url(&format!("{}/redeem", server_origin()));
+                return UiFollow::None;
+            }
             "offline-paste" => return UiFollow::OfflinePaste,
             "offline-file" => return UiFollow::OfflineFile,
             "offline-import" => return UiFollow::OfflineImport,
@@ -2888,6 +2932,8 @@ mod tests {
         assert!(super::STATE.with(|state| state.borrow().pending.as_ref().unwrap().phase == super::Phase::AwaitingLicense));
         let request: serde_json::Value = serde_json::from_str(&super::offline_request().unwrap()).unwrap();
         assert_eq!(request["deviceId"], device);
+        super::STATE.with(|state| state.borrow_mut().order_no.clear());
+        assert_eq!(super::offline_request().unwrap(), device);
         super::STATE.with(|state| {
             let mut s = state.borrow_mut();
             let p = s.pending.as_mut().unwrap();

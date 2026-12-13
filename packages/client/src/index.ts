@@ -62,6 +62,9 @@ export default class KovelaClient extends Service {
   authorizeAdmin(key: string, signal?: AbortSignal): Promise<{ authenticated: true }> {
     return this.request("/api/admin/session", {}, signal, key);
   }
+  admin<T>(action: string, input: unknown, key: string, signal: AbortSignal): Promise<T> {
+    return this.request(`/api/admin/${action}`, input, signal, key);
+  }
   rankGames(key: string, signal?: AbortSignal): Promise<{ games: RankGameConfig[] }> {
     return this.request("/api/admin/rank/games", {}, signal, key);
   }

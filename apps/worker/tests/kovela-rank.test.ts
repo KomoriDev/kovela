@@ -25,7 +25,7 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql"]) {
+  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql", "0015_console.sql"]) {
     if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
@@ -700,4 +700,33 @@ test("rank avatars: bad uploads preserve existing thumbnails and never block ses
   assert.deepEqual(session.player, original.player);
   const me = await call("/players/me", "GET", undefined, session.token);
   assert.deepEqual(me.avatar, original.player.avatar);
+});
+
+test('rank moderation and player privacy independently hide a score on all boards', async t=>{
+  const {env,worker,call}=await ranking(t);
+  env.ADMIN_KEY='d'.repeat(64);
+  env.PUBLIC_ORIGIN='https://kovela.example';
+  const admin=async (action:string,body:unknown={})=>{
+    const response=await worker.fetch(new Request(env.PUBLIC_ORIGIN+'/api/admin/'+action,{
+      method:'POST',headers:{Authorization:`Bearer ${env.ADMIN_KEY}`,'Content-Type':'application/json'},body:JSON.stringify(body),
+    }),env);
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  const {token}=await call('/sessions','POST',{profile:{source:'host',id:'moderation',name:'玩家'},ownerKey:'a'.repeat(64)},undefined,201);
+  const game='/games/com.komoridev.watermelon',list=game+'/boards/classic/entries';
+  const scores=[{clientId:crypto.randomUUID(),board:'classic',value:100,achievedAt:Date.now(),deviceModel:'Band 9'}];
+  await call(game+'/scores:batch','POST',{scores},token);
+  const {seq,player}=(await admin('scores')).items[0];
+  const moderate=(change:string)=>admin('moderate',{seq,player,change,reason:'复核'});
+  await moderate('隐藏成绩');
+  assert.equal((await call(list+'?period=day')).total,0);
+  assert.deepEqual((await call(list+'?includeModels=1')).deviceModels,[]);
+  await call('/players/me','PATCH',{hidden:true},token);
+  await moderate('恢复成绩');
+  assert.equal((await call(list+'?deviceModel=Band%209')).total,0);
+  await call('/players/me','PATCH',{hidden:false},token);
+  assert.equal((await call(list+'?deviceModel=Band%209')).total,1);
+  await moderate('封禁七天');
+  await call(game+'/scores:batch','POST',{scores},token,403);
 });

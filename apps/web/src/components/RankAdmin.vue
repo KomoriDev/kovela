@@ -89,7 +89,7 @@ onBeforeUnmount(() => request.abort());
 
 <template>
   <div class="admin-grid catalog" :aria-busy="busy">
-    <section class="split" aria-label="排行榜游戏">
+    <section class="card" aria-label="排行榜游戏">
       <div class="row">
         <h2>接入游戏 · {{ games.length }}</h2>
         <button type="button" :disabled="busy" @click="load">刷新</button>
@@ -125,7 +125,7 @@ onBeforeUnmount(() => request.abort());
       <p v-if="!draft && busy" class="muted">正在读取游戏列表…</p>
       <p v-if="!draft && error" class="alert" role="alert">{{ error }}</p>
     </section>
-    <section v-if="draft" class="split" aria-label="编辑排行榜">
+    <section v-if="draft" class="card" aria-label="编辑排行榜">
       <h2>{{ draft.revision ? "编辑游戏" : "新增游戏" }}</h2>
       <form @submit.prevent="save">
         <fieldset :disabled="busy">
@@ -250,11 +250,11 @@ onBeforeUnmount(() => request.abort());
   min-width: 0;
 }
 .catalog input[readonly] {
-  color: #63736a;
-  background: #f4f8f5;
+  color: var(--muted);
+  background: var(--field);
 }
 .board {
-  border-top: 1px solid #e2eae5;
+  border-top: 1px solid var(--line);
   padding-top: 16px;
 }
 .pair {
@@ -280,7 +280,7 @@ onBeforeUnmount(() => request.abort());
   flex-shrink: 0;
 }
 .catalog .game[aria-pressed="true"] {
-  background: #effaf4;
+  background: #15392b;
   border-color: #34b27d;
 }
 .catalog .row h2 {

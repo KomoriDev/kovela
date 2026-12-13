@@ -44,6 +44,7 @@ export const router = createRouter({
       component: () => import("./pages/AboutPage.vue"),
       meta: { label: "关于", caption: "About" },
     },
+    {path:'/redeem',name:'redeem',component:()=>import('./pages/RedeemPage.vue'),meta:{label:'兑换授权',caption:'Redeem'}},
     { path: "/:rest(.*)*", redirect: "/" },
   ],
   // The page transition resets scroll while the curtain covers the viewport.

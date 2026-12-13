@@ -124,7 +124,7 @@ export async function updateAvatar(
 
 export async function serveAvatar(db: D1Database, hash: string, headers: Headers) {
   const image = await db.prepare(`SELECT a.jpeg FROM rank_players p
-    JOIN rank_avatars a ON a.player=p.id WHERE p.avatar_hash=? AND p.hidden=0 LIMIT 1`)
+    JOIN rank_avatars a ON a.player=p.id WHERE p.avatar_hash=? AND p.hidden=0 AND p.mask_avatar=0 LIMIT 1`)
     .bind(hash).first<{ jpeg: number[] }>();
   if (!image) throw new HttpError(404, "NOT_FOUND", "头像不存在。");
   headers.set("Content-Type", "image/jpeg");

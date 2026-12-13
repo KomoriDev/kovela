@@ -1,0 +1,19 @@
+CREATE TABLE admin_audit (
+ id INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL,
+ target TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL
+);
+CREATE TABLE api_metrics (
+ hour INTEGER NOT NULL, route TEXT NOT NULL, status INTEGER NOT NULL,
+ requests INTEGER NOT NULL, duration INTEGER NOT NULL, last_at INTEGER NOT NULL, PRIMARY KEY(hour,route,status)
+);
+CREATE TABLE notices (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT NOT NULL, category TEXT NOT NULL,
+ product TEXT NOT NULL, version TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL, enabled INTEGER NOT NULL
+);
+ALTER TABLE rank_players ADD COLUMN banned_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rank_players ADD COLUMN mask_name INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rank_players ADD COLUMN mask_avatar INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rank_bests ADD COLUMN suppressed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rank_model_bests ADD COLUMN suppressed INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX rank_best_seq ON rank_bests(seq);
+CREATE INDEX rank_model_seq ON rank_model_bests(seq);

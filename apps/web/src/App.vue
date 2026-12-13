@@ -4,6 +4,7 @@ import { useRoute } from "vue-router";
 import IntroLoader from "./components/IntroLoader.vue";
 import SiteFooter from "./components/SiteFooter.vue";
 import SiteHeader from "./components/SiteHeader.vue";
+import PublicNotices from './components/PublicNotices.vue';
 import { useScrollState } from "./composables/useScrollState";
 import { gsap, prefersReducedMotion, ScrollTrigger } from "./motion/gsap";
 import { scrollToTarget } from "./motion/smooth";
@@ -103,6 +104,7 @@ function onEnter(el: Element, done: () => void) {
       :style="{ transform: `scaleX(${progress})` }"
     />
     <SiteHeader />
+    <PublicNotices />
 
     <main id="main" class="site-main">
       <RouterView v-slot="{ Component, route: current }">

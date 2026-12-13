@@ -2,6 +2,8 @@ import { Context } from "cordis";
 import { rankRequest, rankPrefix, pruneRank } from "./kovela-rank";
 import { adminRankGames, saveRankGame } from "./rank-catalog";
 import { HttpError, digest, randomToken } from "./http";
+import { activeNotices, audited, consoleData, measure, text } from './console';
+import { claim, generate } from './vouchers';
 import AfdianService, {
   AfdianError,
   verifyWebhookSignature,
@@ -30,7 +32,7 @@ export interface Env {
   TURNSTILE_SECRET_KEY?: string;
   AFDIAN_WEBHOOK_PUBLIC_KEY?: string;
 }
-interface Entitlement {
+export interface Entitlement {
   order_no: string;
   buyer_id: string;
   product_id: string;
@@ -64,6 +66,39 @@ interface Outbox {
 const encoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
 const productIdPattern = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/;
+const loopbackHosts: Record<string, true> = {
+  localhost: true,
+  "127.0.0.1": true,
+  "[::1]": true,
+};
+
+function localDevelopment(env: Env, url: URL, configured: URL) {
+  return (
+    env.DEV_MODE === "true" &&
+    Object.hasOwn(loopbackHosts, url.hostname) &&
+    Object.hasOwn(loopbackHosts, configured.hostname) &&
+    configured.origin === env.PUBLIC_ORIGIN
+  );
+}
+
+function allowedOrigin(env: Env, url: URL, origin: string) {
+  if (origin === env.PUBLIC_ORIGIN) return true;
+  if (env.DEV_MODE !== "true") return false;
+  try {
+    const configured = new URL(env.PUBLIC_ORIGIN);
+    if (!localDevelopment(env, url, configured)) return false;
+    const source = new URL(origin);
+    return (
+      source.origin === origin &&
+      Object.hasOwn(loopbackHosts, source.hostname) &&
+      source.protocol === configured.protocol &&
+      source.port === configured.port
+    );
+  } catch {
+    return false;
+  }
+}
+
 // 签发的会话只要还在这个窗口内，就直接沿用查询订单时核过的爱发电结论。
 // 用户的实际节奏是查询后几秒内点激活；把窗口放长只会让「签发」白等一次
 // 外呼，放短则等于每次激活都重新核对一遍。
@@ -459,6 +494,7 @@ export function createWorker(
     api: AfdianService,
     order: AfdianOrder,
     purchased: ProductConfig[],
+    source = '订单核验通过',
   ) {
     const anchor = purchased[0];
     if (!anchor) return;
@@ -473,16 +509,20 @@ export function createWorker(
         `${labels[index]}为升级订单：请在已激活${lowerEditionNames(product, match.rank)}的同一台手环上激活。`,
       ];
     });
+    const guide=purchaseGuide(labels,order.out_trade_no,notes);
+    const template=await env.DB.prepare('SELECT content FROM guide_template').first<string>('content');
     await env.DB.batch([
       env.DB.prepare(
-        "INSERT INTO purchases(order_no,buyer_id,plan_id,payment_status,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(order_no) DO UPDATE SET payment_status=excluded.payment_status, updated_at=excluded.updated_at",
+        'INSERT INTO purchases(order_no,buyer_id,plan_id,payment_status,updated_at,amount_cents,recorded_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(order_no) DO UPDATE SET payment_status=excluded.payment_status,updated_at=excluded.updated_at,amount_cents=excluded.amount_cents',
       ).bind(
         order.out_trade_no,
         order.user_id,
         order.plan_id,
         order.status,
         now(),
+        Math.round(Number(order.total_amount)*100),now(),
       ),
+      env.DB.prepare('INSERT INTO order_events(order_no,at,event) VALUES(?,?,?)').bind(order.out_trade_no,now(),source),
       // 型号只在还没签发时随订单刷新：已签发的令牌里写死了型号，库里要与之一致。
       ...purchased.map((product, index) =>
         env.DB.prepare(
@@ -502,7 +542,7 @@ export function createWorker(
       ).bind(
         "guide:" + order.out_trade_no,
         order.user_id,
-        purchaseGuide(labels, order.out_trade_no, notes),
+        template ? template.replace('{引导}',()=>guide) : guide,
         now(),
         order.out_trade_no,
         anchor.productId,
@@ -559,6 +599,7 @@ export function createWorker(
             api,
             order,
             products.filter((product) => matchesProduct(order, product)),
+            '自动扫描补录',
           );
           remaining -= 1;
           backfilled += 1;
@@ -578,11 +619,13 @@ export function createWorker(
     seen: number,
     backfilled: number,
   ) {
-    await env.DB.prepare(
-      "INSERT INTO reconcile_runs(id,ran_at,pages,seen,backfilled,error) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ran_at=excluded.ran_at,pages=excluded.pages,seen=excluded.seen,backfilled=excluded.backfilled,error=excluded.error",
-    )
-      .bind(now(), pages, seen, backfilled, error)
-      .run();
+    const values=[now(),pages,seen,backfilled,error];
+    await env.DB.batch([
+      env.DB.prepare('INSERT OR REPLACE INTO reconcile_runs(id,ran_at,pages,seen,backfilled,error) VALUES(1,?,?,?,?,?)').bind(...values),
+      env.DB.prepare('INSERT INTO sweeps(ran_at,pages,seen,backfilled,error) VALUES(?,?,?,?,?)').bind(...values),
+      env.DB.prepare('DELETE FROM sweeps WHERE id<=(SELECT max(id)-3000 FROM sweeps)'),
+      env.DB.prepare('DELETE FROM api_metrics WHERE hour<unixepoch()/3600-168'),
+    ]);
   }
   // 这台设备上已绑定的、算数的型号授权：订单已付款（payment_status=2）或创作者
   // 合成记录。升级要以它为基础，防降级也只看它。
@@ -593,7 +636,7 @@ export function createWorker(
   ): Promise<{ license_id: string; rank: number }[]> {
     if (!product.editions?.length) return [];
     const rows = await env.DB.prepare(
-      "SELECT e.license_id,e.edition FROM entitlements e JOIN purchases p ON p.order_no=e.order_no WHERE e.product_id=? AND e.device_id=? AND e.edition IS NOT NULL AND (p.payment_status=2 OR e.order_no LIKE ?)",
+      "SELECT e.license_id,e.edition FROM entitlements e JOIN purchases p ON p.order_no=e.order_no WHERE e.product_id=? AND e.device_id=? AND e.edition IS NOT NULL AND (p.payment_status=2 OR e.order_no LIKE ? OR e.order_no LIKE 'gift:%')",
     )
       .bind(product.productId, deviceId, CREATOR_ORDER_PREFIX + "%")
       .all<{ license_id: string; edition: string }>();
@@ -608,7 +651,7 @@ export function createWorker(
   // - 升级：只经由升级 SKU 获得的授权，首次绑定要求这台设备已持有更低型号。
   function editionBlock(
     product: ProductConfig,
-    order: Entitlement,
+    order: Pick<Entitlement,'license_id'|'edition'|'device_id'|'upgrade'>,
     deviceId: string,
     held: { license_id: string; rank: number }[],
   ): HttpError | null {
@@ -671,9 +714,14 @@ export function createWorker(
       issuedAt,
       ...(order.edition ? { edition: order.edition } : {}),
     }, env.LICENSE_SIGNING_SEED);
-    const bound = await env.DB.prepare(
-      "UPDATE entitlements SET device_id=?,license_token=COALESCE(license_token,?),issued_at=COALESCE(issued_at,?),state=CASE WHEN state='activated' THEN state ELSE 'issued' END,updated_at=? WHERE license_id=? AND (device_id IS NULL OR device_id=?) RETURNING *",
-    ).bind(deviceId, licenseToken, issuedAt, now(), order.license_id, deviceId).first<Entitlement>();
+    const [update] = await env.DB.batch<Entitlement>([
+      env.DB.prepare(
+        "UPDATE entitlements SET device_id=?,license_token=COALESCE(license_token,?),issued_at=COALESCE(issued_at,?),first_issued=COALESCE(first_issued,?),state=CASE WHEN state='activated' THEN state ELSE 'issued' END,updated_at=? WHERE license_id=? AND (device_id IS NULL OR device_id=?) RETURNING *",
+      ).bind(deviceId,licenseToken,issuedAt,issuedAt,issuedAt,order.license_id,deviceId),
+      env.DB.prepare(`INSERT INTO order_events(order_no,at,event) SELECT order_no,?,product_name||? FROM entitlements WHERE license_id=? AND device_id=?`)
+        .bind(issuedAt,order.license_token?' · 重新签发':' · 已签发',order.license_id,deviceId),
+    ]);
+    const bound=update.results[0];
     if (!bound) throw new HttpError(409, "DEVICE_BOUND", "此应用授权已绑定其他设备。");
     return bound;
   }
@@ -849,6 +897,223 @@ export function createWorker(
       }
     }
   }
+  async function manage(
+    env: Env,
+    ctx: Context,
+    products: ProductConfig[],
+    ready: boolean,
+    action: string,
+    b: Record<string, unknown>,
+  ) {
+    const db = env.DB;
+    switch (action) {
+      case "session":
+        return { authenticated: true };
+      case "rank/games":
+        return adminRankGames(db);
+      case "rank/games/save":
+        return saveRankGame(db, b);
+      case "generate":
+        return generate(db, b, products);
+      case "sweep":
+        await reconcileOrders(env, provider(env, ctx), products);
+        return { ok: true };
+      case "probe":
+        await provider(env, ctx).listOrders(1);
+        return { ok: true };
+      case "recheck":
+      case "diagnosis": {
+        const orderNo = requireString(b, "orderNo", /^\d{16,32}$/);
+        const api = provider(env, ctx);
+        const order = await eligible(api, orderNo);
+        const matched = products.filter((p) => matchesProduct(order, p));
+        if (!matched.length)
+          throw new HttpError(
+            409,
+            "NO_MATCH",
+            "付款成功，但商品方案或 SKU 未匹配。",
+          );
+        if (action === "recheck") {
+          await deliverPurchaseGuide(env, api, order, matched);
+          return { ok: true };
+        }
+        const results = [];
+        const device = requireString(b, "deviceId", /^[a-f0-9]{64}$/);
+        for (const p of matched) {
+          const existing = await db
+            .prepare(
+              "SELECT * FROM entitlements WHERE order_no=? AND product_id=?",
+            )
+            .bind(orderNo, p.productId)
+            .first<Entitlement>();
+          const match = orderEdition(order, p);
+          const row = existing ?? {
+            license_id: "",
+            edition: match?.edition.id ?? null,
+            upgrade: Number(!!match?.upgrade),
+            device_id: null,
+          };
+          const block = editionBlock(
+            p,
+            row,
+            device,
+            await heldEditions(env, p, device),
+          );
+          let message = "核验通过，可在本机激活。";
+          if (p.productId === "com.komoridev.watermelon")
+            message = "请使用换肤插件的账号验证，无需签发。";
+          else if (row.device_id && row.device_id !== device)
+            message = "已绑定其他设备，请核实换机申请。";
+          else if (block) message = block.message;
+          else if (!ready) message = "签发配置未就绪。";
+          else if (!existing) message = "本地缺少授权记录，请重新核单补录。";
+          else if (existing.state === "failed")
+            message = "设备安装失败，请重新连接手环并重试。";
+          else if (existing.device_id) message = "已绑定本机，可重新传输。";
+          results.push({ name: productLabel(p, row.edition), message });
+        }
+        return results;
+      }
+      case "template":
+      case "test": {
+        const content = text(b.content, 500);
+        if (
+          content.split("{引导}").length !== 2 ||
+          /[<>\x00-\x09\x0b-\x1f]/.test(content)
+        )
+          throw new HttpError(
+            400,
+            "INVALID_TEMPLATE",
+            "必须保留一个 {引导}，不能包含尖括号或控制字符。",
+          );
+        if (action === "template")
+          await db
+            .prepare("INSERT OR REPLACE INTO guide_template VALUES(1,?)")
+            .bind(content)
+            .run();
+        else
+          await provider(env, ctx).sendMessage(
+            requireString(b, "recipient", /^[a-f0-9]{32}$/i),
+            content.replace(
+              "{引导}",
+              purchaseGuide(["测试商品"], "0000000000000000"),
+            ),
+          );
+        return { ok: true };
+      }
+      case "preview":
+        return { guide: purchaseGuide(["测试商品"], "0000000000000000") };
+      case "retry":
+      case "resend": {
+        const api = provider(env, ctx);
+        const update =
+          action === "resend"
+            ? db
+                .prepare(
+                  `UPDATE outbox SET state='pending',next_attempt=?,sent_at=NULL,last_error=NULL WHERE id=? AND result='guide' AND state='sent'`,
+                )
+                .bind(
+                  now(),
+                  "guide:" + requireString(b, "orderNo", /^\d{16,32}$/),
+                )
+            : b.batch === true
+              ? db
+                  .prepare(
+                    `UPDATE outbox SET next_attempt=? WHERE id IN(SELECT id FROM outbox WHERE state='pending' AND last_error IS NOT NULL ORDER BY next_attempt LIMIT 8)`,
+                  )
+                  .bind(now())
+              : db
+                  .prepare(
+                    `UPDATE outbox SET next_attempt=? WHERE state='pending' AND id=?`,
+                  )
+                  .bind(now(), text(b.id));
+        if (!(await update.run()).meta.changes)
+          throw new HttpError(
+            409,
+            "STALE_MESSAGE",
+            "没有可操作的消息，请刷新队列。",
+          );
+        await flushOutbox(env, api);
+        return { ok: true };
+      }
+      case "transfer": {
+        const id = text(b.licenseId),
+          reason = text(b.reason, 180),
+          device = requireString(b, "deviceId", /^[a-f0-9]{64}$/);
+        const row = await db
+          .prepare(
+            `SELECT e.*,p.buyer_id FROM entitlements e JOIN purchases p USING(order_no) WHERE license_id=? AND payment_status=2`,
+          )
+          .bind(id)
+          .first<Entitlement>();
+        if (
+          !ready ||
+          !row?.device_id ||
+          row.device_id !== b.oldDevice ||
+          device === row.device_id ||
+          b.confirmed !== true
+        )
+          throw new HttpError(
+            409,
+            "STALE_LICENSE",
+            "请刷新授权记录，确认原绑定和新设备。",
+          );
+        const product = availableProduct(products, row.product_id);
+        const order = await eligible(provider(env, ctx), row.order_no);
+        if (
+          order.user_id !== row.buyer_id ||
+          !matchesProduct(order, product) ||
+          (orderEdition(order, product)?.edition.id ?? null) !== row.edition
+        )
+          throw new HttpError(409, "ORDER_MISMATCH", "买家或商品档位不匹配。");
+        await checkEdition(env, product, row, device);
+        const time = now();
+        const token = signLicense(
+          {
+            v: 1,
+            licenseId: id,
+            productId: row.product_id,
+            deviceId: device,
+            issuedAt: time,
+            ...(row.edition ? { edition: row.edition } : {}),
+          },
+          env.LICENSE_SIGNING_SEED,
+        );
+        const result = await db.batch([
+          db
+            .prepare(
+              `INSERT INTO transfers(license_id,at,old_device,new_device,reason) SELECT license_id,?,device_id,?,? FROM entitlements WHERE license_id=? AND device_id=?`,
+            )
+            .bind(time, device, reason, id, row.device_id),
+          db
+            .prepare(
+              `DELETE FROM sessions WHERE license_id=? AND EXISTS(SELECT 1 FROM entitlements WHERE license_id=? AND device_id=?)`,
+            )
+            .bind(id, id, row.device_id),
+          db
+            .prepare(
+              `DELETE FROM outbox WHERE license_id=? AND result!='guide' AND state='pending' AND EXISTS(SELECT 1 FROM entitlements WHERE license_id=? AND device_id=?)`,
+            )
+            .bind(id, id, row.device_id),
+          db
+            .prepare(
+              `UPDATE outbox SET id=id||':'||lower(hex(randomblob(8))) WHERE id IN (?,?) AND state='sent' AND EXISTS(SELECT 1 FROM entitlements WHERE license_id=? AND device_id=?)`,
+            )
+            .bind(id + ":activated", id + ":failed", id, row.device_id),
+          db
+            .prepare(
+              `UPDATE entitlements SET device_id=?,license_token=?,issued_at=?,updated_at=?,state='issued' WHERE license_id=? AND device_id=?`,
+            )
+            .bind(device, token, time, time, id, row.device_id),
+        ]);
+        if (!result[0].meta.changes)
+          throw new HttpError(409, "STALE_LICENSE", "绑定已变更，请刷新。");
+        return { ok: true };
+      }
+      default:
+        return consoleData(db, action, b, products, ready);
+    }
+  }
   async function dispatch(
     request: Request,
     env: Env,
@@ -856,10 +1121,7 @@ export function createWorker(
   ): Promise<unknown> {
     const url = new URL(request.url);
     const origin = new URL(env.PUBLIC_ORIGIN);
-    const local =
-      env.DEV_MODE === "true" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname) &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    const local = localDevelopment(env, url, origin);
     if (
       origin.origin !== env.PUBLIC_ORIGIN ||
       (!local && origin.protocol !== "https:")
@@ -873,8 +1135,10 @@ export function createWorker(
       signingReady &&
       products.some((product) => product.planIds.length > 0)
     );
+    if(request.method==='GET'&&url.pathname==='/api/notices')return activeNotices(env.DB,'');
     if (request.method === "GET" && url.pathname === "/api/config")
       return {
+        ...(url.searchParams.has('plugin')?{notices:await activeNotices(env.DB,url.searchParams.get('plugin')!).catch(()=>[])}:{}),
         products: products.map(
           ({ productId, productName, purchaseUrl, planIds }) => ({
             productId,
@@ -895,20 +1159,33 @@ export function createWorker(
       throw new HttpError(405, "METHOD_NOT_ALLOWED", "不支持此请求方式。");
     const admin = url.pathname.startsWith("/api/admin/");
     if (admin) {
-      await limit(env, "admin:" + (await digest(request.headers.get("CF-Connecting-IP") ?? "local")), 20, 60);
       if (!/^[a-f0-9]{64}$/.test(env.ADMIN_KEY ?? ""))
         throw new HttpError(503, "ADMIN_NOT_CONFIGURED", "管理员访问密钥尚未配置。");
       const supplied = request.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
       const [expectedHash, suppliedHash] = await Promise.all([digest(env.ADMIN_KEY!), digest(supplied ?? "")]);
       let difference = 0;
       for (let i = 0; i < expectedHash.length; i += 1) difference |= expectedHash.charCodeAt(i) ^ suppliedHash.charCodeAt(i);
-      if (!supplied || difference !== 0) throw new HttpError(401, "ADMIN_AUTH", "管理员访问密钥不正确。");
-      if (url.pathname === "/api/admin/session") return { authenticated: true };
-      if (url.pathname === "/api/admin/rank/games") return adminRankGames(env.DB);
-      if (url.pathname === "/api/admin/rank/games/save")
-        return saveRankGame(env.DB, await bodyOf(request));
+      const authorized=!!supplied&&difference===0;
+      await limit(env,(authorized?'console:':'admin:')+await digest(request.headers.get('CF-Connecting-IP')??'local'),authorized?180:20,60);
+      if (!authorized) throw new HttpError(401, 'ADMIN_AUTH', '管理员访问密钥不正确。');
+      const action=url.pathname.slice('/api/admin/'.length);
+      if(action!=='licenses'){
+        const input=await bodyOf(request);
+        return audited(env.DB,action,input,()=>manage(env,apiContext,products,verificationEnabled,action,input));
+      }
     }
     const body = await bodyOf(request, url.pathname === "/api/webhooks/afdian");
+    if(url.pathname==='/api/redeem'){
+      await limit(env,'redeem:'+await digest(request.headers.get('CF-Connecting-IP')??'local'),10,60);
+      if(!signingReady)throw new HttpError(503,'NOT_CONFIGURED','签发服务未配置。');
+      const deviceId=requireString(body,'deviceId',/^[a-f0-9]{64}$/);
+      const {product,entitlement}=await claim(env.DB,text(body.code,60),deviceId,products,async(p,edition)=>{
+        const blocked=editionBlock(p,{edition,license_id:'',upgrade:0,device_id:null},deviceId,await heldEditions(env,p,deviceId));
+        if(blocked)throw blocked;
+      });
+      const bound=await bindLicense(env,product,entitlement,deviceId);
+      return {v:1,type:'kovela-offline-license',deviceId,productId:product.productId,productName:productLabel(product,bound.edition),licenseId:bound.license_id,licenseToken:bound.license_token!} satisfies OfflineLicense;
+    }
     if (url.pathname === "/api/orders/verify" && !verificationEnabled)
       throw new HttpError(
         503,
@@ -956,6 +1233,7 @@ export function createWorker(
           api,
           order,
           products.filter((product) => matchesProduct(order, product)),
+          '爱发电 Webhook 已核验',
         );
       } catch (error) {
         if (error instanceof HttpError && error.code === "ORDER_NOT_FOUND") {
@@ -987,6 +1265,7 @@ export function createWorker(
                 (product) =>
                   !skuBound(product) && matchesProduct(fallback, product),
               ),
+              '爱发电 Webhook 签名核验通过',
             );
         } else if (!(
           error instanceof HttpError && error.code === "ORDER_NOT_ELIGIBLE"
@@ -1022,6 +1301,7 @@ export function createWorker(
       return { productId: product.productId, afdianUserId, entitled };
     }
     if (url.pathname === "/api/admin/licenses") {
+      return audited(env.DB,'licenses',body,async()=>{
       if (!verificationEnabled) throw new HttpError(503, "NOT_CONFIGURED", "授权签发服务尚未配置完成。");
       if (body.v !== 1 || body.type !== "kovela-offline-request")
         throw new HttpError(400, "INVALID_INPUT", "不是 Kovela 离线激活申请。");
@@ -1044,6 +1324,7 @@ export function createWorker(
         productName: productLabel(product, bound.edition), deviceId,
         licenseId: bound.license_id, licenseToken: bound.license_token!,
       } satisfies OfflineLicense;
+      });
     }
     if (
       url.pathname === "/api/orders/verify" ||
@@ -1401,13 +1682,15 @@ export function createWorker(
       });
       await env.DB.batch([
         env.DB.prepare(
-          "UPDATE entitlements SET state=CASE WHEN state='activated' THEN state ELSE ? END,updated_at=? WHERE license_id=?",
-        ).bind(result, now(), licenseId),
+          "UPDATE entitlements SET state=CASE WHEN state='activated' THEN state ELSE ? END,updated_at=? WHERE license_id=? AND device_id=?",
+        ).bind(result, now(), licenseId,deviceId),
         env.DB.prepare(
-          "DELETE FROM outbox WHERE license_id=? AND result='failed' AND state='pending' AND ?='activated'",
-        ).bind(licenseId, result),
+          "DELETE FROM outbox WHERE license_id=? AND result='failed' AND state='pending' AND ?='activated' AND EXISTS(SELECT 1 FROM entitlements WHERE license_id=? AND device_id=?)",
+        ).bind(licenseId,result,licenseId,deviceId),
+        env.DB.prepare(`INSERT INTO order_events(order_no,at,event) SELECT order_no,?,product_name||? FROM entitlements WHERE license_id=? AND device_id=?`)
+          .bind(now(),result==='activated'?' · 设备安装成功':' · 设备安装失败',licenseId,deviceId),
         env.DB.prepare(
-          "INSERT OR IGNORE INTO outbox(id,license_id,result,recipient,content,next_attempt) SELECT ?,?,?,?,?,? WHERE ?='activated' OR (SELECT state FROM entitlements WHERE license_id=?)!='activated'",
+          "INSERT OR IGNORE INTO outbox(id,license_id,result,recipient,content,next_attempt) SELECT ?,?,?,?,?,? FROM entitlements WHERE (?='activated' OR state!='activated') AND license_id=? AND device_id=?",
         ).bind(
           licenseId + ":" + result,
           licenseId,
@@ -1417,6 +1700,7 @@ export function createWorker(
           now(),
           result,
           licenseId,
+          deviceId,
         ),
       ]);
       await flushOutbox(env, api);
@@ -1461,8 +1745,7 @@ export function createWorker(
     }
     throw new HttpError(404, "NOT_FOUND", "接口不存在。");
   }
-  return {
-    async fetch(request: Request, env: Env): Promise<Response> {
+  async function handle(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
       if (!url.pathname.startsWith("/api/"))
         return env.ASSETS
@@ -1476,7 +1759,7 @@ export function createWorker(
         Vary: "Origin",
       });
       const origin = request.headers.get("origin");
-      if (origin && origin !== env.PUBLIC_ORIGIN)
+      if (origin && !allowedOrigin(env, url, origin))
         return Response.json(
           { error: { code: "ORIGIN_REJECTED", message: "请求来源不被允许。" } },
           { status: 403, headers },
@@ -1528,6 +1811,14 @@ export function createWorker(
       } finally {
         await ctx.stop();
       }
+  }
+  return {
+    async fetch(request: Request,env: Env,ctx?:ExecutionContext){
+      const start=Date.now();
+      const response=await handle(request,env);
+      if(ctx && new URL(request.url).pathname.startsWith('/api/')&&request.method!=='OPTIONS')
+        ctx.waitUntil(measure(env.DB,request,response.status,Date.now()-start).catch(()=>console.error('Kovela metrics write failed')));
+      return response;
     },
     async scheduled(event: ScheduledController, env: Env): Promise<void> {
       if (event.cron === "*/15 * * * *") {

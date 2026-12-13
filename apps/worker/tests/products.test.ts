@@ -170,6 +170,31 @@ async function fixture(
   return { db, env, worker, post, ok, messages };
 }
 
+test('admin accepts loopback aliases only on the configured local development origin', async t => {
+  const { db, env, worker } = await fixture(t);
+  await migrateAll(db);
+  env.ADMIN_KEY = 'e'.repeat(64);
+  const login = (origin: string, host = 'http://127.0.0.1:8787') => worker.fetch(
+    new Request(host + '/api/admin/session', {
+      method: 'POST',
+      headers: { Origin: origin, Authorization: `Bearer ${env.ADMIN_KEY}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    }), env,
+  );
+  const localhost = 'http://localhost:5173';
+  const accepted = await login(localhost);
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.headers.get('Access-Control-Allow-Origin'), localhost);
+  for (const source of ['http://localhost:5174', 'https://localhost:5173', 'http://localhost.example:5173', 'null']) {
+    const blocked = await login(source);
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.has('Access-Control-Allow-Origin'), false);
+  }
+  assert.equal((await login(localhost, origin)).status, 403);
+  env.DEV_MODE = 'false';
+  assert.equal((await login(localhost)).status, 403);
+});
+
 test("public origin verifies an order without Turnstile and then rate-limits that order", async (t) => {
   const { db, env, worker, post, ok } = await fixture(t);
   env.PUBLIC_ORIGIN = origin;
@@ -917,4 +942,41 @@ test("watermelon image entitlement matches its Afdian item without issuing a wea
   const entitlement = await db.prepare("SELECT device_id,license_token FROM entitlements WHERE order_no=? AND product_id=?").bind(orderNo, product.productId).first();
   assert.deepEqual(entitlement, {device_id: null, license_token: null});
   assert.equal((await post("/api/orders/verify", {orderNo: unpaidNo, productId: product.productId})).status, 404);
+});
+
+test('console: a transfer invalidates old receipts and never double-counts a sale', async t => {
+  const {db, env, worker, ok, post}=await fixture(t);
+  await migrateAll(db);
+  env.ADMIN_KEY='e'.repeat(64);
+  const admin=async (action:string,body:unknown={},status=200)=>{
+    const response=await worker.fetch(new Request(env.PUBLIC_ORIGIN+'/api/admin/'+action,{
+      method:'POST',headers:{Authorization:`Bearer ${env.ADMIN_KEY}`,'Content-Type':'application/json'},body:JSON.stringify(body),
+    }),env);
+    const value=await response.json();
+    assert.equal(response.status,status,JSON.stringify(value));
+    return value;
+  };
+  const lookup=await ok('/api/orders/lookup',{orderNo});
+  const deviceId='a'.repeat(64),requestId='old-activation-request',productId=products[0].productId;
+  const first=await ok('/api/activate',{deviceId,requestId,productId,handoffToken:lookup.items[0].handoffToken});
+  const transfer={licenseId:first.licenseId,deviceId:'b'.repeat(64),oldDevice:deviceId,confirmed:true,reason:'售后换机'};
+  await admin('transfer',transfer);
+  await admin('transfer',transfer,409);
+  assert.equal((await post('/api/activation/report',{deviceId,requestId,licenseId:first.licenseId,receiptToken:first.receiptToken,result:'activated'})).status,401);
+  const detail=await admin('detail',{orderNo});
+  assert.equal(detail.items[0].state,'issued');
+  assert.equal(detail.items[0].device_id,transfer.deviceId);
+  assert.equal(detail.history.length,1);
+  assert.equal(JSON.stringify(detail).includes(first.licenseToken),false);
+  await admin('recheck',{orderNo});
+  const report=await admin('overview');
+  assert.deepEqual(report.trend.map(({day,n,cents})=>[Number.isInteger(day),n,cents]),[[true,1,500]]);
+  const {codes}=await admin('generate',{product:productId,batch:'gift',capacity:1,count:1,expires:Math.floor(Date.now()/1000)+600});
+  const claims=await Promise.all([deviceId,transfer.deviceId].map(deviceId=>post('/api/redeem',{code:codes[0],deviceId})));
+  assert.deepEqual(claims.map(r=>r.status).sort(),[200,409]);
+  const gift=await claims.find(r=>r.ok)!.json();
+  const repeated=await ok('/api/redeem',{code:codes[0],deviceId:gift.deviceId});
+  assert.equal(repeated.licenseToken,gift.licenseToken);
+  assert.equal((await admin('overview')).sales.find(s=>s.label==='累计').n,1);
+  assert.equal(JSON.stringify(await admin('audit')).includes(codes[0]),false);
 });

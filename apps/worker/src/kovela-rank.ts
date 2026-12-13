@@ -8,7 +8,7 @@ const day = 86_400_000;
 
 type Body = Record<string, unknown>;
 type Player = { id: string; name: string; hidden: number; avatar_hash: string | null };
-type SignedIn = Player & { can_manage: number };
+type SignedIn = Player & { can_manage: number; banned_until: number };
 
 function requireManager(player: SignedIn) {
   if (!player.can_manage)
@@ -120,7 +120,7 @@ async function authenticate(db: D1Database, request: Request) {
   if (!token) loginRequired();
   const player = await db
     .prepare(
-      `SELECT p.id,p.name,p.hidden,p.avatar_hash,s.can_manage FROM rank_sessions s
+      `SELECT p.id,p.name,p.hidden,p.avatar_hash,p.banned_until,s.can_manage FROM rank_sessions s
        JOIN rank_players p ON p.id=s.player WHERE s.token_hash=? AND s.expires_at>?`,
     )
     .bind(await digest(token), Date.now())
@@ -196,10 +196,10 @@ function personalBest(
   const table = deviceModel ? "rank_model_bests" : "rank_bests";
   return db
     .prepare(
-      `SELECT b.value, b.achieved_at AS achievedAt, CASE WHEN b.hidden=0 THEN
+      `SELECT b.value, b.achieved_at AS achievedAt, CASE WHEN b.hidden=0 AND b.suppressed=0 THEN
     (SELECT 1+count(*) FROM ${table} r WHERE r.game=b.game AND r.board=b.board
       ${deviceModel ? "AND r.device_model=b.device_model" : ""}
-      AND r.period=b.period AND r.bucket=b.bucket AND r.hidden=0 AND r.value>=b.value
+      AND r.period=b.period AND r.bucket=b.bucket AND r.hidden=0 AND r.suppressed=0 AND r.value>=b.value
       AND (r.value>b.value OR r.seq<b.seq)) END AS rank
     FROM ${table} b WHERE b.player=? AND b.game=? AND b.board=? AND b.period=? AND b.bucket=?
       ${deviceModel ? "AND b.device_model=?" : ""}`,
@@ -228,7 +228,7 @@ function writeBests(db: D1Database, byModel: boolean) {
     SELECT ?,?,board,period,bucket,score,at,seq,hidden,model FROM winners WHERE n=1
     ON CONFLICT(player,game,board,period${byModel ? ",device_model" : ""})
     DO UPDATE SET bucket=excluded.bucket,value=excluded.value,achieved_at=excluded.achieved_at,
-      seq=excluded.seq,device_model=excluded.device_model
+      seq=excluded.seq,device_model=excluded.device_model,suppressed=0
     WHERE excluded.bucket>${table}.bucket OR
       (excluded.bucket=${table}.bucket AND excluded.value>${table}.value)`);
 }
@@ -338,7 +338,7 @@ async function submit(
 // Seek past the entire previous NOCASE group rather than scanning every player's
 // row for DISTINCT. The first row is the highest public all-time score per model.
 function modelDirectory(db: D1Database, game: string, board: string) {
-  const visible = `game=? AND board=? AND period='all' AND bucket=0 AND hidden=0`;
+  const visible = `game=? AND board=? AND period='all' AND bucket=0 AND hidden=0 AND suppressed=0`;
   const order = `ORDER BY device_model, value DESC, seq LIMIT 1`;
   return db.prepare(`WITH RECURSIVE models(name) AS (
     SELECT (SELECT device_model FROM rank_model_bests WHERE ${visible} ${order})
@@ -385,7 +385,7 @@ async function entries(
     : Number(query.get("cursor") ?? 0);
   if (!integer(offset) || offset < 0) bad();
   const table = deviceModel ? "rank_model_bests" : "rank_bests";
-  const scope = "b.game=? AND b.board=? AND b.period=? AND b.bucket=? AND b.hidden=0" +
+  const scope = "b.game=? AND b.board=? AND b.period=? AND b.bucket=? AND b.hidden=0 AND b.suppressed=0" +
     (deviceModel ? " AND b.device_model=?" : "");
   const params = [game.id, id, period, bucket, ...(deviceModel ? [deviceModel] : [])];
   const [count, page, models] = await db.batch<Player & { total: number; value: number; achievedAt: number; deviceModel: string }>([
@@ -394,7 +394,8 @@ async function entries(
       .bind(...params),
     db
       .prepare(
-        `SELECT p.id,p.name,p.hidden,p.avatar_hash,b.value,b.achieved_at AS achievedAt,b.device_model AS deviceModel FROM ${table} b
+        `SELECT p.id,CASE WHEN p.mask_name THEN '匿名玩家' ELSE p.name END AS name,p.hidden,
+            CASE WHEN p.mask_avatar=0 THEN p.avatar_hash END AS avatar_hash,b.value,b.achieved_at AS achievedAt,b.device_model AS deviceModel FROM ${table} b
       JOIN rank_players p ON p.id=b.player WHERE ${scope} ORDER BY b.value DESC,b.seq LIMIT ? OFFSET ?`,
       )
       .bind(...params, limit, offset),
@@ -501,6 +502,8 @@ export async function rankRequest(
     }
     if (method === "POST" && route === "/scores:batch") {
       const player = await authenticate(db, request);
+      if (player.banned_until > Date.now() / 1000)
+        throw new HttpError(403, 'SCORES_BLOCKED', '该账号已暂停提交排行榜成绩。');
       // A hidden player's private best must not leak through a score receipt.
       if (player.hidden) requireManager(player);
       return json(await submit(db, player.id, game, body.scores));

@@ -1,11 +1,56 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import type { OfflineLicense, OfflineRequest, PublicConfig } from "@kovela/protocol";
+import { computed, onBeforeUnmount, onMounted, provide, ref } from "vue";
+import type {
+  OfflineLicense,
+  OfflineRequest,
+  PublicConfig,
+} from "@kovela/protocol";
 import { KovelaError } from "@kovela/client";
 import { useContext } from "./context";
 import RankAdmin from "./components/RankAdmin.vue";
 
-const panel = ref<"licenses" | "rank">("licenses");
+import {
+  Activity,
+  ChartColumn,
+  ClipboardList,
+  FileKey,
+  Gift,
+  History,
+  KeyRound,
+  LogOut,
+  Mail,
+  Megaphone,
+  ScanSearch,
+  Trophy,
+  Users,
+} from "lucide-vue-next";
+import { consoleKey } from "./admin";
+import Overview from "./components/ConsoleOverview.vue";
+import Records from "./components/ConsoleRecords.vue";
+import Delivery from "./components/ConsoleDelivery.vue";
+import Operations from "./components/ConsoleOperations.vue";
+
+const pages = [
+  { id: "overview", title: "数据概览", icon: ChartColumn, group: "工作台" },
+  { id: "health", title: "服务监控", icon: Activity },
+  { id: "orders", title: "订单管理", icon: ClipboardList, group: "交易与授权" },
+  { id: "delivery", title: "私信与补单", icon: Mail },
+  { id: "records", title: "授权与换机", icon: FileKey },
+  { id: "licenses", title: "许可证签发", icon: KeyRound },
+  { id: "diagnosis", title: "激活诊断", icon: ScanSearch },
+  { id: "vouchers", title: "兑换码", icon: Gift },
+  { id: "rank", title: "排行榜管理", icon: Trophy, group: "运营与系统" },
+  { id: "scores", title: "成绩与玩家", icon: Users },
+  { id: "notices", title: "公告管理", icon: Megaphone },
+  { id: "audit", title: "操作日志", icon: History },
+];
+const panel = ref("overview");
+const title = computed(() => pages.find((p) => p.id === panel.value)?.title);
+function navigate(id: string) {
+  panel.value = id;
+  error.value = "";
+  window.scrollTo(0, 0);
+}
 
 const client = useContext().kovela;
 const config = ref<PublicConfig>();
@@ -33,12 +78,31 @@ const resultJson = computed(() =>
   result.value ? JSON.stringify(result.value, null, 2) : "",
 );
 let request = new AbortController();
+provide(consoleKey, {
+  get products() {
+    return config.value?.products ?? [];
+  },
+  async call<T>(action: string, body: unknown = {}) {
+    const { signal } = request;
+    try {
+      return await client.admin<T>(
+        action,
+        body,
+        authenticatedKey.value,
+        signal,
+      );
+    } catch (e) {
+      if (!signal.aborted && e instanceof KovelaError && e.status === 401)
+        logout();
+      throw e;
+    }
+  },
+});
 
 function failure(cause: unknown) {
   if (request.signal.aborted) return;
+  if (cause instanceof KovelaError && cause.status === 401) logout();
   error.value = cause instanceof Error ? cause.message : "请求失败。";
-  if (cause instanceof KovelaError && cause.status === 401)
-    authenticatedKey.value = "";
 }
 async function login() {
   if (authenticating.value) return;
@@ -63,6 +127,9 @@ async function login() {
 function logout() {
   request.abort();
   request = new AbortController();
+  config.value = undefined;
+  productId.value = "";
+  panel.value = "overview";
   authenticatedKey.value = "";
   keyInput.value = "";
   requestText.value = "";
@@ -194,22 +261,36 @@ onBeforeUnmount(() => request.abort());
 </script>
 
 <template>
-  <div class="admin">
-    <header>
-      <a href="/"
-        ><img src="/brand/kovela-mark.png" width="32" height="32" alt="" />Kovela</a
+  <div class="admin" :class="{ signed: authenticatedKey }">
+    <aside class="rail">
+      <a class="brand" href="/"
+        ><img
+          src="/brand/kovela-mark.png"
+          width="32"
+          height="32"
+          alt=""
+        />Kovela <small>Admin</small></a
       >
-      <button v-if="authenticatedKey" type="button" @click="logout">退出</button>
-      <a v-else href="/">返回</a>
-    </header>
-    <main>
-      <h1>管理后台</h1>
-      <nav v-if="authenticatedKey" class="row" aria-label="管理功能" style="margin-bottom: 20px">
-        <button :aria-pressed="panel === 'licenses'" :class="{ primary: panel === 'licenses' }" @click="panel = 'licenses'">许可证签发</button>
-        <button :aria-pressed="panel === 'rank'" :class="{ primary: panel === 'rank' }" :disabled="issuing" @click="panel = 'rank'">排行榜管理</button>
+      <nav v-if="authenticatedKey" aria-label="管理功能">
+        <template v-for="p in pages" :key="p.id">
+          <small v-if="p.group">{{ p.group }}</small>
+          <button
+            :aria-current="panel === p.id ? 'page' : undefined"
+            :disabled="issuing"
+            @click="navigate(p.id)"
+          >
+            <component :is="p.icon" :size="17" />{{ p.title }}
+          </button>
+        </template>
       </nav>
+      <button v-if="authenticatedKey" class="exit" @click="logout">
+        <LogOut :size="16" />退出登录
+      </button>
+    </aside>
+    <main>
+      <h1>{{ authenticatedKey ? title : "管理后台" }}</h1>
       <p v-if="error" class="alert" role="alert">{{ error }}</p>
-      <form v-if="!authenticatedKey" class="gate" @submit.prevent="login">
+      <form v-if="!authenticatedKey" class="gate card" @submit.prevent="login">
         <div class="key">
           <label for="admin-key">管理员访问密钥</label>
           <input
@@ -237,13 +318,40 @@ onBeforeUnmount(() => request.abort());
         </button>
       </form>
       <KeepAlive v-else>
-        <RankAdmin v-if="panel === 'rank'" :admin-key="authenticatedKey" @unauthorized="logout" />
+        <RankAdmin
+          v-if="panel === 'rank'"
+          :admin-key="authenticatedKey"
+          @unauthorized="logout"
+        />
       </KeepAlive>
+      <template v-if="authenticatedKey">
+        <Overview
+          v-if="['overview', 'health', 'audit'].includes(panel)"
+          :key="panel"
+          :mode="panel"
+          @go="navigate"
+        />
+        <Records
+          v-if="['orders', 'records', 'diagnosis'].includes(panel)"
+          :key="panel"
+          :mode="panel"
+        />
+        <Delivery v-if="panel === 'delivery'" />
+        <Operations
+          v-if="['vouchers', 'scores', 'notices'].includes(panel)"
+          :key="panel"
+          :mode="panel"
+        />
+      </template>
       <div v-if="authenticatedKey && panel === 'licenses'" class="admin-grid">
-        <section class="split" aria-label="签发申请">
+        <section class="card" aria-label="签发申请">
           <div class="row">
             <h2>激活申请</h2>
-            <button type="button" :disabled="issuing" @click="fileInput?.click()">
+            <button
+              type="button"
+              :disabled="issuing"
+              @click="fileInput?.click()"
+            >
               选择文件
             </button>
             <input
@@ -327,13 +435,15 @@ onBeforeUnmount(() => request.abort());
             <button
               type="submit"
               class="primary"
-              :disabled="issuing || !buyerConfirmed || !config?.verificationEnabled"
+              :disabled="
+                issuing || !buyerConfirmed || !config?.verificationEnabled
+              "
             >
               {{ issuing ? "核单并签发中" : "核单并签发" }}
             </button>
           </form>
         </section>
-        <section class="split" aria-label="签发结果">
+        <section class="card" aria-label="签发结果">
           <h2>签发结果</h2>
           <template v-if="result">
             <p class="ok">已签发 · {{ result.productName }}</p>
@@ -343,7 +453,9 @@ onBeforeUnmount(() => request.abort());
             <p class="mono">{{ result.deviceId }}</p>
             <textarea :value="resultJson" readonly aria-label="许可证 JSON" />
             <div class="row">
-              <button type="button" class="primary" @click="download">下载 JSON</button>
+              <button type="button" class="primary" @click="download">
+                下载 JSON
+              </button>
               <button type="button" @click="copy(resultJson)">复制 JSON</button>
               <button type="button" @click="copy(result.licenseToken)">
                 复制授权串
