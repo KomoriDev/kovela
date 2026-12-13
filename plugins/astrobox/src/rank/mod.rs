@@ -15,6 +15,7 @@ mod avatar;
 mod management;
 mod format;
 mod local;
+mod model;
 mod net;
 mod protocol;
 mod store;
@@ -425,11 +426,20 @@ pub(super) async fn on_watch_message(raw: &str) -> bool {
             return true;
         }
     }
+    // 仅在需要兜底时查询当前连接，不使用刷新页面时留下的旧设备列表。
+    let Some(model) = model::resolve(&message, async {
+        crate::with_deadline(device::get_connected_device_list(), std::time::Duration::from_secs(2))
+            .await.unwrap_or_default()
+    }).await else {
+        let text = protocol::error(&message.id, "MODEL_UNSUPPORTED", "无法确认设备型号，请切换全部型号");
+        reply(&message.game, text).await;
+        return true;
+    };
     match message.request.clone() {
         Request::Hello => on_hello(&message).await,
-        Request::Sync { scores, progress } => on_sync(&message, scores, progress).await,
+        Request::Sync { scores, progress } => on_sync(&message, model, scores, progress).await,
         Request::Board { board, period, limit, around, avatars, have } => {
-            on_board(&message, &board, &period, limit, around, avatars, &have).await
+            on_board(&message, model, &board, &period, limit, around, avatars, &have).await
         }
     }
     true
@@ -463,19 +473,19 @@ fn status_of(result: Option<&api::ScoreResult>) -> ScoreStatus {
     }
 }
 
-async fn on_sync(message: &Message, scores: Vec<protocol::WatchScore>, progress: Option<protocol::WatchProgress>) {
+async fn on_sync(message: &Message, model: &str, scores: Vec<protocol::WatchScore>, progress: Option<protocol::WatchProgress>) {
     let ctx = Ctx { id: message.id.clone(), game: message.game.clone() };
     let game = message.game.as_str();
     let submissions: Vec<Submission> = scores
-        .iter()
+        .into_iter()
         .map(|score| Submission {
-            client_id: score.cid.clone(),
-            board: score.board.clone(),
-            value: score.value.clone(),
+            client_id: score.cid,
+            board: score.board,
+            value: score.value,
             achieved_at: score.at,
-            device_model: message.device_model.clone(),
+            device_model: model.to_owned(),
             duration_ms: score.dur,
-            meta: score.meta.clone(),
+            meta: score.meta,
         })
         .collect();
 
@@ -601,10 +611,10 @@ async fn read_board(ctx: Option<&Ctx>, game: &str, board: &str, period: &str, li
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn on_board(message: &Message, board: &str, period: &str, limit: u32, around: bool, want_avatars: bool, have: &[String]) {
+async fn on_board(message: &Message, model: &str, board: &str, period: &str, limit: u32, around: bool, want_avatars: bool, have: &[String]) {
     let ctx = Ctx { id: message.id.clone(), game: message.game.clone() };
     let game = message.game.as_str();
-    let leaderboard = match read_board(Some(&ctx),game,board,period,limit,around,&message.device_model).await {
+    let leaderboard = match read_board(Some(&ctx), game, board, period, limit, around, model).await {
         Ok(leaderboard) => leaderboard,
         Err(refusal) => {
             reply(game, protocol::error(&message.id, refusal.code, &refusal.message)).await;
@@ -638,7 +648,8 @@ async fn on_board(message: &Message, board: &str, period: &str, limit: u32, arou
         wanted.truncate(MAX_AVATARS_PER_BOARD);
     }
     let me = leaderboard.me.as_ref().map(|me| (me.rank, me.value.clone()));
-    let text = protocol::board_result(&message.id, board, period, &leaderboard.device_model, leaderboard.total, &rows, me, wanted.len());
+    // Backend::entries 已核对实际筛选范围。旧 SDK 按请求原文校验回包和索引缓存。
+    let text = protocol::board_result(&message.id, board, period, &message.device_model, leaderboard.total, &rows, me, wanted.len());
     reply(game, text).await;
     for hash in wanted {
         if let Some(bytes) = fetch_avatar(&hash).await {

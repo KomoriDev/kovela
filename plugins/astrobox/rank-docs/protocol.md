@@ -28,7 +28,11 @@
 
 上行消息另有 `game`，即快应用包名，例如 `com.komoridev.watermelon`。
 
-Kovela 2.1.0 起，`sync` 和 `board` 的消息外层支持可选 `deviceModel`，最多 64 字符。`sync` 使用手环系统型号，插件将它写入每条提交；不要用手机型号、连接名、序列号或设备 ID。`board` 默认请求同型号，切换全部型号或无法识别时省略。`board-result` 回显实际筛选的 `deviceModel`；缺省表示全部型号。手环分开缓存同型号与全榜，拒绝把未回显型号的旧版回复标成同型号榜。
+Kovela 2.1.0 起，`sync` 和 `board` 的消息外层支持可选 `deviceModel`，最多 64 字符。有效型号以游戏上报为准。`board` 省略型号始终表示全部型号，不能因插件识别出设备而改变范围。
+
+Kovela 2.1.1 起，带成绩的 `sync` 型号为空或为占位值、`board` 显式指定占位值时，插件读取实时连接列表。Level 4 不提供发送方地址或独立硬件型号；只允许单设备的名称匹配内置机型表，使用标准型号提交或查询，不发送连接名、尾码、地址。无法确定时，`sync` 仍提交到全榜；显式同型号查询返回 `MODEL_UNSUPPORTED`，不把全榜伪装成同型号榜。
+
+`board-result` 在服务端实际筛选范围校验通过后，回显手环请求的 `deviceModel`（包括旧游戏的 `Dev Product`），以兼容旧 SDK 的回包校验和本地缓存。占位值仅作手环侧查询标记，不作服务端型号。缺省表示全部型号。
 
 大小上限：上行单条不超过 6 KiB（插件拒收超过 8 KiB 的消息），下行单条不超过 4 KiB。
 
@@ -202,6 +206,7 @@ Kovela 2.1.0 起，`sync` 和 `board` 的消息外层支持可选 `deviceModel`�
 | `PERMISSION_DENIED` | 用户拒绝了 `account.profile` 授权 |
 | `UNKNOWN_GAME` | 服务端没有登记这个游戏，插件的开发者模式里也没有 |
 | `UNKNOWN_BOARD` | 榜单不存在 |
+| `MODEL_UNSUPPORTED` | 无法确认同型号范围，请只连接目标设备重试或切换全部型号 |
 | `SERVER_UNREACHABLE` | 连不上服务端 |
 | `SERVER_ERROR` | 服务端返回了意外的错误 |
 | `RATE_LIMITED` | 请求太频繁 |

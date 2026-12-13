@@ -25,7 +25,7 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql"]) {
+  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql"]) {
     if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
@@ -558,12 +558,41 @@ test("historical best only affects all-time boards, including in a mixed batch",
   }
 });
 
+test("retiring Dev Product keeps scores and allows an explicit same-best restore without reordering", async t => {
+  const {call, db} = await ranking(t);
+  const {token} = await call("/sessions", "POST", {
+    profile: {source: "host", id: "returning", name: "玩家"}, ownerKey: "d".repeat(64),
+  }, undefined, 201);
+  const send = (scores: unknown[]) => call(melon + "/scores:batch", "POST", {scores}, token);
+  const list = () => call(melonList + "?includeModels=1");
+  const original = record("old", 6153, "Legacy");
+  await send([original, record("other", 42, "Dev Product Pro")]);
+  const rows = db.prepare("SELECT period,bucket,value,seq,achieved_at,hidden FROM rank_bests ORDER BY period");
+  const before = (await rows.all()).results;
+  await db.batch(["rank_bests", "rank_model_bests"].map(table =>
+    db.prepare(`UPDATE ${table} SET device_model='DEV_Product' WHERE device_model='Legacy'`)));
+  const sql = await readFile(new URL("../migrations/0014_rank_dev_product.sql", import.meta.url), "utf8");
+  await db.batch(sql.split(";").filter(s => s.trim()).map(s => db.prepare(s)));
+  assert.deepEqual((await list()).deviceModels, ["Dev Product Pro"]);
+  assert.equal((await list()).entries[0].deviceModel, "");
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_model_bests").first("n"), 3);
+  const restore = {...record("fix", 6153, "Band 10"), meta: {restoreBest: true}};
+  await send([{...restore, clientId: original.clientId}]);
+  assert.equal((await list()).entries[0].deviceModel, "");
+  await send([restore]);
+  assert.equal((await list()).entries[0].deviceModel, "Band 10");
+  assert.equal((await call(melonList + "?period=day")).entries[0].deviceModel, "");
+  await send([{...restore, deviceModel: "Band 11", clientId: record("again", 1).clientId}]);
+  assert.equal((await list()).entries[0].deviceModel, "Band 10");
+  assert.deepEqual((await rows.all()).results, before);
+});
+
 test("model validation keeps placeholders out and rejects invalid filters", async t => {
   const {call} = await ranking(t);
   const {token} = await call("/sessions", "POST", {
     profile: {source: "host", id: "user", name: "玩家"}, ownerKey: "b".repeat(64),
   }, undefined, 201);
-  const unknown = [undefined,"", " ", "UNKNOWN", "unknown device", "N/A", "--", "未识别", "未知设备", "手表", "watch", "null", "ap", "AP"];
+  const unknown = [undefined,"", " ", "UNKNOWN", "unknown device", "N/A", "--", "未识别", "未知设备", "手表", "watch", "null", "ap", "AP", "Dev Product", "DEV_product"];
   const invalid = [null, 123, {}, [], "x".repeat(65), "X\n", "X\t2", "x\0", "<img>", "x\u200b", "a\u202e", "😘"];
   const submit = async (models: unknown[], prefix: string) => (await call(melon + "/scores:batch", "POST", {
     scores: models.map((m,i) => record(prefix + i, 10 + i, m)),
@@ -577,7 +606,7 @@ test("model validation keeps placeholders out and rejects invalid filters", asyn
   const valid = ["中".repeat(64), " A.B_3+ (Gen 2), SX: 5/4 ", "Watch\u00a0 Pro", "乐·享：表（1），Pro"];
   assert.ok((await submit(valid, "v")).every(r => r.status === "accepted"));
   assert.equal((await call(melonList + "?deviceModel=watch+pro")).entries[0].deviceModel, "Watch Pro");
-  for (const filter of ["Unknown", "X\t", "x".repeat(65), "<?>"]) {
+  for (const filter of ["Unknown", "Dev Product", "X\t", "x".repeat(65), "<?>"]) {
     await call(melonList + "?deviceModel=" + encodeURIComponent(filter), "GET", undefined, undefined, 400);
   }
 });

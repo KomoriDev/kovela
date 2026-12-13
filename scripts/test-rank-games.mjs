@@ -11,19 +11,19 @@ async function bundle(game) {
   const src = new URL(`../../${game}/src/`, import.meta.url);
   const ux = await readFile(new URL("pages/rank/rank.ux", src), "utf8");
   const script = ux.match(/<script>([\s\S]*?)<\/script>/)[1];
-  const store = game === "angrybirds" ? "./game/store.js" : "./settings.js";
+  const store = game === "angrybirds" ? "../../game/store.js" : "../../settings.js";
   const result = await build({
     stdin: {
-      contents: `export {default as rank} from "./rank.js";
+      contents: `export {default as rank} from "../../rank.js";
         export {default as store} from "${store}";\n${script}`,
-      resolveDir: fileURLToPath(src),
+      resolveDir: fileURLToPath(new URL("pages/rank/", src)),
     },
     bundle: true, write: false, format: "cjs", external: ["@system.*"],
   });
   return result.outputFiles[0].text;
 }
 
-async function open(game, data, { offline, score, preload = true, boardFailure, holdBoard, status = "accepted", model = "  Band  10 ", product, remoteBest = 12 } = {}) {
+async function open(game, data, { offline, score, preload = true, boardFailure, holdBoard, status = "accepted", model = "  Band  10 ", product, getInfo, remoteBest = 12 } = {}) {
   if (!fixtures.has(game)) fixtures.set(game, bundle(game));
   const sent = [];
   const connection = {
@@ -50,6 +50,7 @@ async function open(game, data, { offline, score, preload = true, boardFailure, 
     set({ key, value, success }) { data.set(key, value); success?.(); },
   };
   const device = { getInfo({success, fail}) {
+    if (getInfo) return getInfo({success, fail});
     if (model === null) return fail();
     success({model, product, deviceId: "NOT_FOR_UPLOAD", serial: "NOT_FOR_UPLOAD", brand: "TestBrand"});
   } };
@@ -169,7 +170,6 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
     assert.match(reopened.page.heading, /上次同型号.*1/);
     const switched = await open(game, data, {model: "Watch 5"});
     assert.equal(switched.page.rows.length, 0);
-    assert.equal(switched.page.mine, "暂无缓存");
   });
   test(`${game}: an empty save never creates a score`, async () => {
     const { page, sent, sync } = await open(game, new Map());
@@ -179,6 +179,38 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
     assert.match(page.status, /单人斯诺克|通关|结束一局/);
   });
 }
+
+test("firmware placeholders don't split boards or hide a usable model", async () => {
+  for (const [info, expected] of [
+    [{model: "ap", product: "Dev Product"}, ""],
+    [{model: "DEV_Product", product: "Watch 6", deviceModel: "other"}, "Watch 6"],
+    [{model: "ap", product: "dev-product", deviceModel: "Band 10"}, "Band 10"],
+    [{model: "Band 9", product: "Band 10", deviceModel: "Band 11"}, "Band 9"],
+    [{model: "ap", product: "Dev Product", miProductId: "miwear.watch.p65"}, "REDMI Watch 6"],
+  ]) {
+    const run = await open("watermelon", new Map(), {score: 6153, getInfo({success}) {
+      success({miProductId: "987654321", miDeviceAlias: "Private", ...info});
+    }});
+    await run.sync();
+    assert.equal(run.page.sameModel, !!expected);
+    assert.equal(run.sent[0].deviceModel, expected || undefined);
+    assert.doesNotMatch(JSON.stringify(run.sent), /987654321|Private|miwear\.watch|dev[ _-]product/i);
+  }
+});
+
+test("a failed read retries once, and re-opening uses the successful session model", async () => {
+  let calls = 0;
+  const run = await open("watermelon", new Map(), {getInfo({success, fail}) {
+    if (++calls === 1) return fail();
+    success({model: calls === 2 ? "Band 10" : "unknown"});
+  }});
+  assert.equal(run.page.model, "Band 10");
+  run.page.onHide();
+  run.page.onShow();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(run.page.model, "Band 10");
+  assert.equal(calls, 2);
+});
 
 test("unknown, missing and invalid models gracefully use the global board", async () => {
   for (const model of [null, "ap", "AP", "unknown", "未知设备", "N/A", "", "x".repeat(65), "a\\nb"]) {

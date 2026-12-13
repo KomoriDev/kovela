@@ -297,6 +297,15 @@ async function submit(
   const scopes = [...new Map(valid.map((s) => [scopeKey(s), s])).values()];
   const writes = [writeBests(db, false)];
   if (valid.some((s) => s.deviceModel)) writes.push(writeBests(db, true));
+  // Only a fresh explicit restore may label a tied, unidentified all-time best.
+  // Preserve the original receipt order and achievement time, even across devices.
+  const repairs = valid.filter(s => s.restoreBest && s.deviceModel).map(s =>
+    db.prepare(`UPDATE rank_bests SET device_model=?
+      WHERE player=? AND game=? AND board=? AND period='all' AND value=? AND device_model=''
+        AND EXISTS (SELECT 1 FROM rank_receipts
+          WHERE player=? AND game=? AND client_id=? AND batch=?)`)
+      .bind(s.deviceModel, player, game.id, s.board, s.value, player, game.id, s.clientId, batch),
+  );
   const [receipts, ...responses] = await db.batch<Record<string, unknown>>([
     db
       .prepare(
@@ -308,11 +317,12 @@ async function submit(
     ...writes.map((stmt) =>
       stmt.bind(payload, player, game.id, batch, JSON.stringify(buckets(now)), player, game.id),
     ),
+    ...repairs,
     ...scopes.map(({ board, deviceModel }) =>
       personalBest(db, player, game.id, board, "all", 0, deviceModel),
     ),
   ]);
-  const bests = new Map(scopes.map((scope, i) => [scopeKey(scope), responses[writes.length + i].results[0]]));
+  const bests = new Map(scopes.map((scope, i) => [scopeKey(scope), responses[writes.length + repairs.length + i].results[0]]));
   const accepted = new Set(receipts.results.map((row) => row.client_id));
   return {
     results: results.map((item) => {

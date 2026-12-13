@@ -42,8 +42,11 @@ for (const [name, board] of Object.entries(games)) {
     throw new Error("Unexpected package or missing rank route: " + name);
   }
   await generate(join(src, "rank.js"), service(manifest.package, board));
-  const script = pageScript(board);
-  await generate(join(src, "pages/rank/rank.ux"), name === "angrybirds" ? angryBirdsPage(script) : page(board, script));
+  // 台球的排行榜与游戏菜单共用布局，由游戏维护页面，只生成服务。
+  if (name !== "billiard") {
+    const script = pageScript(board);
+    await generate(join(src, "pages/rank/rank.ux"), name === "angrybirds" ? angryBirdsPage(script) : page(board, script));
+  }
   console.log(`${manifest.package}: ${board.id} · ${board.title}`);
 }
 
@@ -63,7 +66,7 @@ function service(game, board) {
   return `// ${banner}
 import storage from "@system.storage"
 import interconnect from "@system.interconnect"
-import {watchModel} from "./kovela-rank/model.js"
+import {createDeviceReader} from "./kovela-rank/model.js"
 ${history ? `import GameStore from "${history.module}"\n` : ""}import {createKovelaRank, interconnectTransport} from "./kovela-rank/index.js"
 
 // 各页面独立打包；通过 $app.$def.rank 共享同一个本地队列和缓存。
@@ -139,7 +142,7 @@ function request(upload, deviceModel) {
 
 export default {
   record, request, disconnect,
-  watchModel,
+  readDevice: createDeviceReader(),
   best() { return client.best(board) },
   pending: client.pending,
   ${cached},
@@ -187,21 +190,6 @@ function pageScript(board) {
   return `import router from "@system.router"
 import device from "@system.device"
 
-// 只取设备公开型号。读不到或固件未回调时不阻塞游戏，也不猜测型号。
-function readModel() {
-  return new Promise(function (resolve) {
-    if (!device || typeof device.getInfo !== "function") return resolve("")
-    const timer = setTimeout(function () { resolve("") }, 1200)
-    function done(info) {
-      clearTimeout(timer)
-      resolve(info ? {model: info.model, product: info.product} : null)
-    }
-    try {
-      device.getInfo({success: done, fail: function () { done(null) }})
-    } catch (e) { done(null) }
-  })
-}
-
 export default {
   private: {
     best: "--", pending: 0, status: "", heading: "总榜", mine: "暂无缓存",
@@ -211,11 +199,10 @@ export default {
   onShow() {
     const epoch = ++this.epoch
     this.busy = true
-    readModel().then((info) => {
+    this.$app.$def.rank.readDevice(device, setTimeout, clearTimeout).then((info) => {
       if (epoch !== this.epoch) return
-      const model = info ? this.$app.$def.rank.watchModel(info.model, info.product) : ""
-      this.model = model
-      this.sameModel = !!model
+      this.model = info.model
+      this.sameModel = !!info.model
       this.loadScope(false)
     })
   },
