@@ -166,30 +166,30 @@ export function astroboxRelay(
       )
         return finish("未匹配转发 SKU");
     }
-    let error: string | null = null;
+    let response: Response;
     try {
-      const response = await transport(endpoint, {
+      response = await transport(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: job.payload,
-        redirect: "error",
+        // workerd 不支持 "error"。不跟随跳转，下面按非 2xx 处理。
+        redirect: "manual",
         signal: AbortSignal.timeout(6000),
       });
-      if (!response.ok) error = `AstroBox HTTP ${response.status}`;
-      else {
-        const result: unknown = await response.json();
-        if (
-          !result ||
-          typeof result !== "object" ||
-          !("ec" in result) ||
-          result.ec !== 200
-        )
-          error = "AstroBox 未确认接收（ec 非 200）";
-      }
-    } catch {
-      error = "AstroBox 请求失败或响应格式错误";
+    } catch (error) {
+      const timeout = error instanceof Error && error.name === "TimeoutError";
+      return finish(timeout ? "AstroBox 请求超时" : "AstroBox 网络请求失败", true);
     }
-    await finish(error, error !== null);
+    if (!response.ok) return finish(`AstroBox HTTP ${response.status}`, true);
+    let result: unknown;
+    try {
+      result = await response.json();
+    } catch {
+      return finish(`AstroBox HTTP ${response.status}，无法读取 JSON 回执`, true);
+    }
+    if (!result || typeof result !== "object" || !("ec" in result) || result.ec !== 200)
+      return finish("AstroBox 未确认接收（ec 非 200）", true);
+    await finish(null);
   }
 
   return {
