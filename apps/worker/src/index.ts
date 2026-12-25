@@ -650,18 +650,21 @@ export function createWorker(
       env.DB.prepare('DELETE FROM api_metrics WHERE hour<unixepoch()/3600-168'),
     ]);
   }
-  // 这台设备上已绑定的、算数的型号授权：订单已付款（payment_status=2）或创作者
-  // 合成记录。升级要以它为基础，防降级也只看它。
+  // 不同买家的手环可能返回相同设备码。升级和防降级只看该买家在本机的
+  // 同一应用授权；买家取自订单，兑换记录使用独立的 gift 身份。
   async function heldEditions(
     env: Env,
     product: ProductConfig,
     deviceId: string,
+    buyerId: string,
   ): Promise<{ license_id: string; rank: number }[]> {
     if (!product.editions?.length) return [];
     const rows = await env.DB.prepare(
-      "SELECT e.license_id,e.edition FROM entitlements e JOIN purchases p ON p.order_no=e.order_no WHERE e.product_id=? AND e.device_id=? AND e.edition IS NOT NULL AND (p.payment_status=2 OR e.order_no LIKE ? OR e.order_no LIKE 'gift:%')",
+      `SELECT e.license_id,e.edition FROM entitlements e JOIN purchases p USING(order_no)
+       WHERE e.product_id=? AND e.device_id=? AND p.buyer_id=? COLLATE NOCASE
+         AND e.edition IS NOT NULL AND (p.payment_status=2 OR e.order_no LIKE ? OR e.order_no LIKE 'gift:%')`,
     )
-      .bind(product.productId, deviceId, CREATOR_ORDER_PREFIX + "%")
+      .bind(product.productId, deviceId, buyerId, CREATOR_ORDER_PREFIX + "%")
       .all<{ license_id: string; edition: string }>();
     return rows.results.map((row) => ({
       license_id: row.license_id,
@@ -714,7 +717,8 @@ export function createWorker(
     deviceId: string,
   ) {
     if (!order.edition || !product.editions?.length) return;
-    const block = editionBlock(product, order, deviceId, await heldEditions(env, product, deviceId));
+    const held = await heldEditions(env, product, deviceId, order.buyer_id);
+    const block = editionBlock(product, order, deviceId, held);
     if (block) throw block;
   }
   async function bindLicense(
@@ -761,7 +765,7 @@ export function createWorker(
     // 先只用 D1 挑选：签发时排除已绑定其他设备的授权（以前是复核完爱发电才
     // 跳过，最新几单都绑了别的设备时，后面没绑定的订单永远轮不到）。
     const rows = await env.DB.prepare(
-      "SELECT e.* FROM purchases p JOIN entitlements e ON e.order_no=p.order_no WHERE lower(p.buyer_id)=? AND p.payment_status=2 AND e.product_id=? AND (?='' OR e.device_id IS NULL OR e.device_id=?) ORDER BY p.updated_at DESC LIMIT 20",
+      "SELECT e.*,p.buyer_id FROM purchases p JOIN entitlements e ON e.order_no=p.order_no WHERE lower(p.buyer_id)=? AND p.payment_status=2 AND e.product_id=? AND (?='' OR e.device_id IS NULL OR e.device_id=?) ORDER BY p.updated_at DESC LIMIT 20",
     )
       .bind(afdianUserId, product.productId, deviceId ?? "", deviceId ?? "")
       .all<Entitlement>();
@@ -778,7 +782,7 @@ export function createWorker(
     // 签发时按本机已持有的型号预先排除会被拒的候选：没有基础版的升级订单
     // 跳过、退回普通订单；低于本机已有型号的订单跳过。都被排除时如实报原因。
     const held =
-      deviceId && product.editions?.length ? await heldEditions(env, product, deviceId) : [];
+      deviceId && product.editions?.length ? await heldEditions(env, product, deviceId, afdianUserId) : [];
     let blocked: HttpError | null = null;
     // 每个候选都要现场问一次爱发电：一次请求最多复核 3 单，与以前相同。
     let checks = 0;
@@ -841,7 +845,7 @@ export function createWorker(
         highestEdition(product),
       ),
     ]);
-    return env.DB.prepare("SELECT * FROM entitlements WHERE order_no=? AND product_id=?")
+    return env.DB.prepare("SELECT e.*,p.buyer_id FROM entitlements e JOIN purchases p USING(order_no) WHERE order_no=? AND product_id=?")
       .bind(orderNo, product.productId)
       .first<Entitlement>();
   }
@@ -999,7 +1003,7 @@ export function createWorker(
             p,
             row,
             device,
-            await heldEditions(env, p, device),
+            await heldEditions(env, p, device, order.user_id),
           );
           let message = "核验通过，可在本机激活。";
           if (p.productId === "com.komoridev.watermelon")
@@ -1223,7 +1227,7 @@ export function createWorker(
       if(!signingReady)throw new HttpError(503,'NOT_CONFIGURED','签发服务未配置。');
       const deviceId=requireString(body,'deviceId',/^[a-f0-9]{64}$/);
       const {product,entitlement}=await claim(env.DB,text(body.code,60),deviceId,products,async(p,edition)=>{
-        const blocked=editionBlock(p,{edition,license_id:'',upgrade:0,device_id:null},deviceId,await heldEditions(env,p,deviceId));
+        const blocked=editionBlock(p,{edition,license_id:'',upgrade:0,device_id:null},deviceId,await heldEditions(env,p,deviceId,'gift'));
         if(blocked)throw blocked;
       });
       const bound=await bindLicense(env,product,entitlement,deviceId);
@@ -1362,7 +1366,7 @@ export function createWorker(
       const paidOrder = await eligible(api, orderNo);
       if (!matchesProduct(paidOrder, product)) throw new HttpError(404, "ORDER_NOT_ELIGIBLE", "此订单不包含所选应用。");
       await deliverPurchaseGuide(env, api, paidOrder, products.filter((item) => item.planIds.length > 0 && matchesProduct(paidOrder, item)));
-      const order = await env.DB.prepare("SELECT * FROM entitlements WHERE order_no=? AND product_id=?").bind(orderNo, productId).first<Entitlement>();
+      const order = await env.DB.prepare("SELECT e.*,p.buyer_id FROM entitlements e JOIN purchases p USING(order_no) WHERE order_no=? AND product_id=?").bind(orderNo, productId).first<Entitlement>();
       if (!order) throw new HttpError(503, "SERVICE_UNAVAILABLE", "暂时无法读取授权订单。");
       const bound = await bindLicense(env, product, order, deviceId);
       return {
@@ -1615,7 +1619,7 @@ export function createWorker(
           "该激活链接已用于另一请求，请重新验证订单。",
         );
       const order = await env.DB.prepare(
-        "SELECT * FROM entitlements WHERE license_id=?",
+        "SELECT e.*,p.buyer_id FROM entitlements e JOIN purchases p USING(order_no) WHERE license_id=?",
       )
         .bind(session.license_id)
         .first<Entitlement>();

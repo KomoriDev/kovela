@@ -239,11 +239,11 @@ fn is_hex(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn usable_label(value: &str) -> Option<String> {
+fn usable_label(value: &str) -> Option<&str> {
     let text = value.trim();
     let count = text.chars().count();
     if (1..=80).contains(&count) && !text.chars().any(char::is_control) {
-        Some(text.to_string())
+        Some(text)
     } else {
         None
     }
@@ -699,15 +699,13 @@ fn render_offline(root: &str) {
     ui::render(root, theme::shell().child(page).child(theme::footer(&[("爱发电", PURCHASE_EVENT), ("官方群", COMMUNITY_EVENT)])));
 }
 
-fn connected_name(addr: &str) -> Option<String> {
-    STATE.with(|state| {
-        state
-            .borrow()
-            .devices
-            .iter()
-            .find(|(item, _)| item == addr)
-            .and_then(|(_, name)| usable_label(name))
-    })
+fn activation_model<'a>(reported: Option<&'a str>, addr: &str, devices: &[(String, String)]) -> Option<&'a str> {
+    if let Some(name) = reported.and_then(usable_label).filter(|s| !rank::model::placeholder(s)) {
+        return Some(name);
+    }
+    // 激活有明确的目标地址，只用该设备的名称匹配标准型号，不上报原始连接名。
+    let (_, name) = devices.iter().find(|(item, _)| item == addr)?;
+    rank::model::connected_model(name.strip_suffix(" · 历史").unwrap_or(name))
 }
 
 fn parse_offers(value: &Value) -> Result<Vec<Offer>, String> {
@@ -731,7 +729,7 @@ fn parse_offers(value: &Value) -> Result<Vec<Offer>, String> {
         }
         offers.push(Offer {
             product_id: product_id.to_string(),
-            product_name: name.unwrap(),
+            product_name: name.unwrap().to_owned(),
             route: Route::Order { handoff_token: token.to_string() },
             bound_device_id: item
                 .get("boundDeviceId")
@@ -768,7 +766,7 @@ fn parse_account_products(value: &Value, afdian_user_id: &str) -> Result<Vec<Off
         }
         offers.push(Offer {
             product_id: product_id.to_string(),
-            product_name: name.unwrap(),
+            product_name: name.unwrap().to_owned(),
             route: Route::Account { afdian_user_id: afdian_user_id.to_string() },
             bound_device_id: item
                 .get("boundDeviceId")
@@ -1723,7 +1721,7 @@ async fn report(pending: Pending) {
         "/api/activation/report",
         {
             let mut payload = json!({"receiptToken":receipt_token,"requestId":pending.id,"licenseId":issued.license_id,"deviceId":issued.device_id,"result":if success{"activated"}else{"failed"}});
-            if let Some(model) = pending.device_model.clone().or_else(|| connected_name(&pending.addr)) {
+            if let Some(model) = pending.device_model {
                 payload["deviceModel"] = Value::String(model);
             }
             payload
@@ -1817,15 +1815,13 @@ async fn on_device_message(raw: &str) {
             fail("连接到的应用不匹配");
             return;
         }
-        let handoff = STATE.with(|state| {
+        let (handoff, model) = STATE.with(|state| {
             let mut s = state.borrow_mut();
-            let model = message
-                .get("deviceModel")
-                .and_then(Value::as_str)
-                .and_then(usable_label);
-            s.pending.as_mut().unwrap().device_id = Some(id.into());
-            s.pending.as_mut().unwrap().device_model = model;
-            s.handoff.clone()
+            let model = activation_model(message["deviceModel"].as_str(), &pending.addr, &s.devices);
+            let current = s.pending.as_mut().unwrap();
+            current.device_id = Some(id.into());
+            current.device_model = model.map(str::to_owned);
+            (s.handoff.clone(), model)
         });
         if pending.offline {
             set_phase(&pending.id, Phase::AwaitingLicense, "已读取手环设备码");
@@ -1868,8 +1864,8 @@ async fn on_device_message(raw: &str) {
                 if let Some(host) = host_install_id_bounded(HOST_ID_TIMEOUT).await {
                     body["hostId"] = Value::String(host);
                 }
-                if let Some(model) = pending.device_model.clone() {
-                    body["deviceModel"] = Value::String(model);
+                if let Some(model) = model {
+                    body["deviceModel"] = Value::String(model.to_owned());
                 }
                 post::<Issued>(&handoff.server_origin, "/api/account/activate", body).await
             }
@@ -2906,6 +2902,34 @@ mod tests {
         assert!(super::STATE.with(|state| state.borrow().pending.as_ref().unwrap().phase == super::Phase::Installing));
         super::complete_offline("pending");
         assert!(super::STATE.with(|state| state.borrow().pending.as_ref().unwrap().phase == super::Phase::Complete));
+    }
+
+    #[test]
+    fn activation_resolves_placeholder_from_target_only() {
+        use futures_util::FutureExt;
+        for (reported, name, expected) in [
+            (Some("Vela ap"), "Xiaomi Smart Band 9 F4A5", Some("Xiaomi Smart Band 9")),
+            (Some("Dev Product"), "小米手环9 NFC版 · 历史", Some("Xiaomi Smart Band 9 NFC")),
+            (None, "小米手环9 陶瓷特别版", Some("Xiaomi Smart Band 9")),
+            (Some("Vela AP"), "Alice 的手环", None),
+            (Some("Band 11"), "小米手环9", Some("Band 11")),
+        ] {
+            let mut pending = pending_at(super::Phase::Hello, None, false);
+            pending.offline = true;
+            pending.issued = None;
+            super::STATE.with(|state| *state.borrow_mut() = super::State {
+                order_no: "0000000000000001".into(),
+                offline: Some(super::OfflineState::default()),
+                devices: vec![("other".into(), "小米手环10".into()), ("addr".into(), name.into())],
+                pending: Some(pending),
+                ..Default::default()
+            });
+            let reply = json!({"v":1,"id":"pending","type":"device","productId":"com.komoridev.billiard",
+                "deviceId":"a".repeat(64),"deviceModel":reported}).to_string();
+            super::on_device_message(&reply).now_or_never().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&super::offline_request().unwrap()).unwrap();
+            assert_eq!(request["deviceModel"].as_str(), expected, "{reported:?} / {name}");
+        }
     }
 
     #[test]

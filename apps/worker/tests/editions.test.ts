@@ -310,6 +310,22 @@ test("升级订单要求设备先有普通版；已有更高型号时拒绝降�
   await rejected("/api/activate", activateBody(await lookup(upgradeNo), otherDevice), 409, "DEVICE_BOUND");
 });
 
+test("同设备码的不同买家不能借用普通版升级，也不互相阻止签发", async (t) => {
+  const { ok, rejected, lookup, activateBody } = await fixture(t);
+  const device = "e".repeat(64);
+  const activate = async (no: string) => ok("/api/activate", activateBody(await lookup(no), device));
+  await activate(standardNo);
+  const upgrade = await lookup(accountUpgradeNo);
+  await rejected("/api/activate", activateBody(upgrade, device), 409, "UPGRADE_REQUIRES_BASE");
+
+  await activate(upgradeNo);
+  const standard = await activate(accountStandardNo);
+  assert.equal(payloadOf(standard.licenseToken).edition, "standard");
+  const upgraded = await ok("/api/activate", activateBody(upgrade, device));
+  assert.equal(payloadOf(upgraded.licenseToken).edition, "online");
+  await rejected("/api/activate", activateBody(await lookup(accountStandardNo), device), 409, "EDITION_DOWNGRADE");
+});
+
 test("管理员签发与离线签发沿用同一套型号规则", async (t) => {
   const { env, worker, post, ok } = await fixture(t);
   const device = "6".repeat(64);
@@ -389,15 +405,15 @@ test("账号激活优先高型号：没有基础版时退回普通版订单，�
   });
   assert.equal(blocked.status, 409);
   assert.equal((await blocked.json()).error.code, "UPGRADE_REQUIRES_BASE");
-  // 已持有联机版的设备再用升级包：没必要，如实拒绝，保留这份订单。
-  const redundant = await post("/api/account/activate", {
+  // 同码的另一个买家已经升级，不代表本账号有基础版或联机版。
+  const shared = await post("/api/account/activate", {
     afdianUserId: lonely,
     productId: landlord.productId,
     deviceId: device,
     requestId: "account-edition-lonely-0002",
   });
-  assert.equal(redundant.status, 409);
-  assert.equal((await redundant.json()).error.code, "EDITION_DOWNGRADE");
+  assert.equal(shared.status, 409);
+  assert.equal((await shared.json()).error.code, "UPGRADE_REQUIRES_BASE");
 });
 
 test("账号同时有联机版和普通版订单时，新设备直接拿联机版", async (t) => {

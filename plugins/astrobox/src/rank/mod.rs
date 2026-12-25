@@ -15,7 +15,7 @@ mod avatar;
 mod management;
 mod format;
 mod local;
-mod model;
+pub(crate) mod model;
 mod net;
 mod protocol;
 mod store;

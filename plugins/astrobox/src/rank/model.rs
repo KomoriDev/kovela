@@ -4,8 +4,8 @@ use crate::astrobox::psys_host_v4::device::DeviceInfo;
 // Level 4 只有连接名，不能把用户自定义的文本或蓝牙地址当作公开型号。
 // 只输出表中常量，代号与手环 SDK 的 productNames 一致。
 const MODELS: &[(&str, &[&str])] = &[
-    ("Xiaomi Smart Band 9", &["小米手环9", "miwear.watch.n66cn", "miwear.watch.n66gl"]),
-    ("Xiaomi Smart Band 9 NFC", &["小米手环9 NFC", "miwear.watch.n66nfc"]),
+    ("Xiaomi Smart Band 9", &["小米手环9", "小米手环9 陶瓷特别版", "miwear.watch.n66cn", "miwear.watch.n66gl"]),
+    ("Xiaomi Smart Band 9 NFC", &["小米手环9 NFC", "小米手环9 NFC版", "miwear.watch.n66nfc"]),
     ("Xiaomi Smart Band 9 Pro", &["小米手环9 Pro", "miwear.watch.n67cn"]),
     ("Xiaomi Smart Band 10", &["小米手环10", "miwear.watch.o66cn"]),
     ("Xiaomi Smart Band 10 NFC", &["小米手环10 NFC", "miwear.watch.o66nfc"]),
@@ -21,7 +21,7 @@ const MODELS: &[(&str, &[&str])] = &[
     ("Xiaomi Watch S5 46mm", &["小米手表S5 46mm", "miwear.watch.p62"]),
 ];
 
-fn connected_model(name: &str) -> Option<&'static str> {
+pub(crate) fn connected_model(name: &str) -> Option<&'static str> {
     let name = name.trim();
     // 仅允许完整机型后的四位十六进制尾码，不能用前缀匹配（如 10 / 10 Pro）。
     let name = match name.rsplit_once([' ', '_', '-']) {
@@ -36,7 +36,7 @@ fn connected_model(name: &str) -> Option<&'static str> {
     })
 }
 
-fn placeholder(name: &str) -> bool {
+pub(crate) fn placeholder(name: &str) -> bool {
     let mut buf = [0u8; 32];
     let mut len = 0;
     for byte in name.bytes().filter(|b| !b" ._/-".contains(b)) {
@@ -44,7 +44,9 @@ fn placeholder(name: &str) -> bool {
         buf[len] = byte.to_ascii_lowercase();
         len += 1;
     }
-    matches!(std::str::from_utf8(&buf[..len]).unwrap_or_default(),
+    // 激活 SDK 会把固件的品牌 Vela 和型号占位值拼在一起。
+    let key = std::str::from_utf8(&buf[..len]).unwrap_or_default();
+    matches!(key.strip_prefix("vela").unwrap_or(key),
         "" | "ap" | "devproduct" | "unknown" | "unknownmodel" | "unknowndevice" | "unknownwatch" | "unknownband"
         | "na" | "none" | "null" | "undefined" | "default" | "generic" | "device" | "model" | "watch" | "band"
         | "smartwatch" | "smartband" | "wearable" | "未识别" | "未识别型号" | "未识别设备" | "未知" | "未知设备"
