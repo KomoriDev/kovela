@@ -27,6 +27,7 @@ import {
   Wallet,
   Contact,
   Package,
+  Webhook,
 } from "lucide-vue-next";
 import { consoleKey } from "./admin";
 import Overview from "./components/ConsoleOverview.vue";
@@ -36,6 +37,7 @@ import Operations from "./components/ConsoleOperations.vue";
 import AfdianSync from "./components/AfdianSync.vue";
 import Buyers from "./components/AfdianBuyers.vue";
 import Plans from "./components/AfdianPlans.vue";
+import AstroBoxRelay from "./components/AstroBoxRelay.vue";
 import Revenue from "./components/AfdianRevenue.vue";
 
 const pages = [
@@ -47,6 +49,7 @@ const pages = [
   { id: "buyers", title: "赞助者与买家", icon: Contact },
   { id: "plans", title: "商品与型号", icon: Package },
   { id: "delivery", title: "私信与补单", icon: Mail },
+  { id: "relay", title: "AstroBox 转发", icon: Webhook },
   { id: "records", title: "授权与换机", icon: FileKey, group: "授权管理" },
   { id: "licenses", title: "许可证签发", icon: KeyRound },
   { id: "diagnosis", title: "激活诊断", icon: ScanSearch },
@@ -353,6 +356,7 @@ onBeforeUnmount(() => request.abort());
           :mode="panel"
         />
         <Delivery v-if="panel === 'delivery'" />
+        <AstroBoxRelay v-if="panel === 'relay'" />
         <Operations
           v-if="['vouchers', 'scores', 'notices'].includes(panel)"
           :key="panel"

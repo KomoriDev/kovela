@@ -6,6 +6,7 @@ import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
 import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders } from './afdian-sync';
 import { creatorData, sendSupport } from './creator';
+import { astroboxRelay, manageRelay } from "./astrobox";
 import AfdianService, {
   AfdianError,
   verifyWebhookSignature,
@@ -404,10 +405,10 @@ function requireString(
 }
 async function bodyOf(
   request: Request,
-  acceptAnyContentType = false,
+  webhook?: { raw: string },
 ): Promise<Record<string, unknown>> {
   if (
-    !acceptAnyContentType &&
+    !webhook &&
     !request.headers
       .get("content-type")
       ?.toLowerCase()
@@ -435,7 +436,9 @@ async function bodyOf(
     offset += chunk.length;
   }
   try {
-    const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const raw = new TextDecoder().decode(bytes);
+    if (webhook) webhook.raw = raw;
+    const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== "object" || Array.isArray(value))
       throw new Error();
     return value as Record<string, unknown>;
@@ -929,6 +932,11 @@ export function createWorker(
     switch (action) {
       case "session":
         return { authenticated: true };
+      case "relay":
+      case "relaySave":
+      case "relayRemove":
+      case "relayRetry":
+        return manageRelay(db, products, action, b);
       case "rank/games":
         return adminRankGames(db);
       case "rank/games/save":
@@ -1208,7 +1216,8 @@ export function createWorker(
         return audited(env.DB,action,input,()=>manage(env,apiContext,products,verificationEnabled,action,input));
       }
     }
-    const body = await bodyOf(request, url.pathname === "/api/webhooks/afdian");
+    const webhook = url.pathname === "/api/webhooks/afdian" ? { raw: "" } : undefined;
+    const body = await bodyOf(request, webhook);
     if(url.pathname==='/api/redeem'){
       await limit(env,'redeem:'+await digest(request.headers.get('CF-Connecting-IP')??'local'),10,60);
       if(!signingReady)throw new HttpError(503,'NOT_CONFIGURED','签发服务未配置。');
@@ -1229,7 +1238,7 @@ export function createWorker(
     if (url.pathname === "/api/activate" && !signingReady)
       throw new HttpError(503, "NOT_CONFIGURED", "授权签发服务尚未配置完成。");
     const api = provider(env, apiContext);
-    if (url.pathname === "/api/webhooks/afdian") {
+    if (webhook) {
       if (
         !env.WEBHOOK_TOKEN ||
         env.WEBHOOK_TOKEN.length < 32 ||
@@ -1260,6 +1269,8 @@ export function createWorker(
         ))
       )
         throw new HttpError(401, "WEBHOOK_SIGNATURE", "Webhook 签名验证失败。");
+      if (await astroboxRelay(env.DB, products, api, providerFetch).accept(data.order, webhook.raw))
+        return { ec: 200, em: "" };
       try {
         const order = await eligible(api, data.order.out_trade_no, "pending");
         await deliverPurchaseGuide(
@@ -1878,6 +1889,10 @@ export function createWorker(
           ),
         ]);
         const products = catalog(env);
+        if (event.cron === OUTBOX_CRON) {
+          await astroboxRelay(env.DB, products, api, providerFetch).flush()
+            .catch(() => console.error("AstroBox delivery queue failed"));
+        }
         if ((event.cron ?? '').trim() !== OUTBOX_CRON) {
           await reconcileOrders(env, api, products);
           await scheduleImport(env.DB);
