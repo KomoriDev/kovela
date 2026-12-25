@@ -9,7 +9,7 @@ const games = {
     empty: "暂无单人斯诺克清台成绩",
   },
   angrybirds: {
-    id: "stars", title: "总星数", unit: "星", max: 120, accent: "#fad10a",
+    id: "stars", title: "总星数", unit: "星", max: 192, accent: "#fad10a",
     empty: "暂无通关星数", history: { module: "./game/store.js", read: "totalStars" },
   },
   watermelon: {

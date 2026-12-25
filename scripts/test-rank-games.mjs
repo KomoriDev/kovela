@@ -89,6 +89,22 @@ test("old level stars are summed before manual upload, even on a cold start", as
   }
 });
 
+test("space stars update the existing classic best without replaying a level", async () => {
+  const data = new Map([["angrybirds-save-v1", JSON.stringify({ stars: Array(40).fill(3) })]]);
+  const classic = await open("angrybirds", data);
+  await classic.sync();
+  assert.equal(classic.sent[0].scores[0].value, 120);
+
+  data.set("angrybirds-save-v1", JSON.stringify({ stars: Array(64).fill(3) }));
+  const updated = await open("angrybirds", data, { preload: false, remoteBest: 120 });
+  await updated.sync();
+  const score = updated.sent[0].scores[0];
+  assert.equal(score.board, "stars");
+  assert.equal(score.value, 192);
+  assert.equal(score.meta.restoreBest, true);
+  assert.equal(updated.page.best, "192 星");
+});
+
 test("opening the bird board while the main page is reading its save completes", async () => {
   const { page, sent, sync } = await open("angrybirds", oldBirds(), { preload: "loading" });
   await sync();
@@ -110,7 +126,7 @@ test("old match results never count as solo snooker clearances", async () => {
   assert.match(page.status, /单人斯诺克/);
 });
 
-for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds", "stars", 120], ["watermelon", "classic", 8476]]) {
+for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds", "stars", 192], ["watermelon", "classic", 8476]]) {
   test(`${game}: ap must not mask the actual product name`, async () => {
     const run = await open(game, new Map(), { model: "ap", product: "Xiaomi Smart Band 10", score });
     assert.equal(run.page.model, "Xiaomi Smart Band 10");

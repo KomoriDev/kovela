@@ -25,7 +25,7 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql", "0015_console.sql"]) {
+  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql", "0015_console.sql", "0019_angrybirds_space_stars.sql"]) {
     if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
@@ -162,7 +162,7 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   });
   for (const [pkg, board, max] of [
     ["billiard", "snooker", 147],
-    ["angrybirds", "stars", 120],
+    ["angrybirds", "stars", 192],
   ] as const) {
     const base = "/games/com.komoridev." + pkg;
     const posted = await call(
