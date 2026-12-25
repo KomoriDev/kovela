@@ -4,7 +4,7 @@ import type { ProductConfig } from "@kovela/protocol";
 import { number, text } from "./console";
 import { HttpError } from "./http";
 
-const endpoint = "https://asastrobox-api.waterflames.cn/webhook/ifdian";
+const endpoint = "https://astrobox-api.astralsight.space/webhook/ifdian";
 const id = /^[a-f0-9]{32}$/;
 const localPlan = (products: ProductConfig[], plan: string) =>
   products.some((p) => p.planIds.includes(plan));
