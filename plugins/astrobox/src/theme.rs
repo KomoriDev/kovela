@@ -378,6 +378,7 @@ pub(crate) fn service_badge(status: ServiceStatus) -> ui::Element {
     let (text, background, foreground) = match status {
         ServiceStatus::Checking => ("○ 检查中", color::SURFACE_CONTAINER_HIGH, color::ON_SURFACE_VARIANT),
         ServiceStatus::Healthy => ("● 服务正常", color::SUCCESS_CONTAINER, color::ON_SUCCESS_CONTAINER),
+        ServiceStatus::Unstable => ("○ 连接不稳", color::SURFACE_CONTAINER_HIGH, color::ON_SURFACE_VARIANT),
         ServiceStatus::Unavailable => ("● 服务异常", color::ERROR_CONTAINER, color::ON_ERROR_CONTAINER),
     };
     let badge = ui::Element::new(ui::ElementType::Badge, Some(text))
@@ -406,14 +407,14 @@ pub(crate) fn service_badge(status: ServiceStatus) -> ui::Element {
         .child(badge)
 }
 
-/// 服务异常的原因横幅，附带改走离线激活的入口。
-pub(crate) fn service_reason(reason: &str, disabled: bool) -> ui::Element {
-    let action = link("网络不通？改用离线激活 →", "offline-activate");
-    banner(
-        &format!("无法连接 Kovela：{reason}"),
-        Tone::Error,
-        Some(if disabled { action.disabled() } else { action }),
-    )
+pub(crate) fn service_reason(status: ServiceStatus, reason: &str, locked: bool, running: bool) -> ui::Element {
+    let action = link(if running { "检测中…" } else { "重新检测" }, "service-recheck");
+    let action = Some(if locked || running { action.disabled() } else { action });
+    if status == ServiceStatus::Unstable {
+        banner(&format!("{reason}。可以继续尝试在线激活，或换个网络再试。"), Tone::Info, action)
+    } else {
+        banner(reason, Tone::Error, action)
+    }
 }
 
 // ───────────────────────────── 输入 ─────────────────────────────

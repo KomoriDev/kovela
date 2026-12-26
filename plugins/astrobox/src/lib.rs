@@ -63,7 +63,13 @@ enum ServiceStatus {
     #[default]
     Checking,
     Healthy,
+    Unstable,
     Unavailable,
+}
+
+enum ServiceError {
+    Network(net::NetError),
+    Server(String),
 }
 
 #[derive(Clone)]
@@ -138,6 +144,8 @@ struct State {
     service_check_started: bool,
     /// 后台服务检查是否在跑：同一时刻只跑一个。
     service_probe_running: bool,
+    /// 探测期间若已有业务请求更新状态，丢弃迟到的探测结论。
+    service_revision: u32,
     service_reason_visible: bool,
     status_clicks: u8,
     last_status_click: Option<Instant>,
@@ -891,8 +899,10 @@ fn render() {
         if !choosing && !complete {
             page = page.child(theme::stepper(&["验证购买", "写入手环"], 2));
         }
-        if s.service_status == ServiceStatus::Unavailable && s.service_reason_visible {
-            page = page.child(theme::service_reason(&s.service_reason, ui_locked));
+        if s.service_reason_visible {
+            page = page.child(theme::service_reason(
+                s.service_status, &s.service_reason, ui_locked, s.service_probe_running,
+            ));
         }
         for notice in &s.notices {
             if notice.product.is_empty() || s.handoff.as_ref().is_some_and(|h| h.product_id == notice.product)
@@ -1091,12 +1101,9 @@ async fn scan_tick(id: &str) {
     }
 }
 
-/// 业务请求的超时：连接 12 秒，整次请求（含读完响应）20 秒。
-const POST_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const POST_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
-/// 服务检查的超时：它只决定状态徽标，给得更短。
-const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探测和在线激活共用时限，避免弱网下探测比实际请求更早超时。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn post<T: serde::de::DeserializeOwned>(
     origin: &str,
@@ -1109,22 +1116,20 @@ async fn post<T: serde::de::DeserializeOwned>(
         origin,
         path,
         Some(&body),
-        POST_CONNECT_TIMEOUT,
-        POST_TOTAL_TIMEOUT,
+        CONNECT_TIMEOUT,
+        TOTAL_TIMEOUT,
     )
     .await;
     let (status, result) = match reply {
         Ok(reply) => (reply.status, parse_response(reply.status, &reply.body)),
-        Err(net::NetError::Body) => return Err("服务器响应不完整，请重试".into()),
         Err(error) => {
-            let reason = if error == net::NetError::Timeout {
-                "服务器响应超时，请检查网络后重试"
-            } else {
-                "无法连接服务器，请检查网络后重试"
-            }
-            .to_string();
-            update_service(Err(reason.clone()));
-            return Err(reason);
+            let message = match error {
+                net::NetError::Connect => "无法连接服务器，请切换 Wi-Fi 或移动网络后重试",
+                net::NetError::Timeout => "服务器响应超时，请切换 Wi-Fi 或移动网络后重试",
+                net::NetError::Body => "服务器响应不完整，请重试",
+            };
+            update_service(Err(ServiceError::Network(error)));
+            return Err(message.into());
         }
     };
     match &result {
@@ -1132,7 +1137,7 @@ async fn post<T: serde::de::DeserializeOwned>(
             update_service(Ok(()));
         }
         Err(reason) if status >= 500 || (200..300).contains(&status) => {
-            update_service(Err(reason.clone()));
+            update_service(Err(ServiceError::Server(reason.clone())));
         }
         _ => {}
     }
@@ -1173,7 +1178,7 @@ struct ServiceConfig {
     notices: Vec<Notice>,
 }
 
-async fn check_service() -> Result<Vec<Notice>, String> {
+async fn check_service() -> Result<Vec<Notice>, ServiceError> {
     let manifest: Value = serde_json::from_str(include_str!("../manifest.json")).expect("plugin manifest");
     let path = format!("/api/config?plugin={}", manifest["version"].as_str().unwrap_or_default());
     let reply = net::send(
@@ -1181,16 +1186,12 @@ async fn check_service() -> Result<Vec<Notice>, String> {
         server_origin(),
         &path,
         None,
-        PROBE_CONNECT_TIMEOUT,
-        PROBE_TOTAL_TIMEOUT,
+        CONNECT_TIMEOUT,
+        TOTAL_TIMEOUT,
     )
     .await
-    .map_err(|error| match error {
-        net::NetError::Connect => "无法连接服务，请检查网络",
-        net::NetError::Timeout => "服务响应超时，请检查网络",
-        net::NetError::Body => "服务响应不完整",
-    })?;
-    parse_service_config(reply.status, &reply.body)
+    .map_err(ServiceError::Network)?;
+    parse_service_config(reply.status, &reply.body).map_err(ServiceError::Server)
 }
 
 fn parse_service_config(status: u16, bytes: &[u8]) -> Result<Vec<Notice>, String> {
@@ -1201,35 +1202,37 @@ fn parse_service_config(status: u16, bytes: &[u8]) -> Result<Vec<Notice>, String
     Ok(config.notices)
 }
 
-fn update_service(result: Result<(), String>) -> bool {
+fn update_service(result: Result<(), ServiceError>) -> bool {
+    let (status, reason) = match result {
+        Ok(()) => (ServiceStatus::Healthy, String::new()),
+        Err(ServiceError::Network(error)) => {
+            let reason = match error {
+                net::NetError::Connect => "暂时无法连接 Kovela",
+                net::NetError::Timeout => "连接 Kovela 超时",
+                net::NetError::Body => "响应未接收完整",
+            };
+            (ServiceStatus::Unstable, reason.into())
+        }
+        Err(ServiceError::Server(reason)) => (ServiceStatus::Unavailable, reason),
+    };
     STATE.with(|state| {
         let mut s = state.borrow_mut();
-        match result {
-            Ok(()) => {
-                let changed = s.service_status != ServiceStatus::Healthy;
-                s.service_status = ServiceStatus::Healthy;
-                s.service_reason.clear();
-                s.service_reason_visible = false;
-                changed
-            }
-            Err(reason) => {
-                let changed = s.service_status != ServiceStatus::Unavailable
-                    || s.service_reason != reason;
-                if s.service_status != ServiceStatus::Unavailable && s.offline.is_none() {
-                    s.service_reason_visible = true;
-                }
-                s.service_status = ServiceStatus::Unavailable;
-                s.service_reason = reason;
-                changed
-            }
+        s.service_revision = s.service_revision.wrapping_add(1);
+        let changed = s.service_status != status || s.service_reason != reason;
+        if s.service_status != status {
+            // 网络不通不能证明服务故障；仅明确的服务错误自动展开一次。
+            s.service_reason_visible = status == ServiceStatus::Unavailable && s.offline.is_none();
         }
+        s.service_status = status;
+        s.service_reason = reason;
+        changed
     })
 }
 
 fn toggle_service_reason() {
     STATE.with(|state| {
         let mut s = state.borrow_mut();
-        if s.service_status == ServiceStatus::Unavailable {
+        if matches!(s.service_status, ServiceStatus::Unstable | ServiceStatus::Unavailable) {
             s.service_reason_visible = !s.service_reason_visible;
         }
     });
@@ -1259,32 +1262,42 @@ fn status_shortcut(now: Instant) -> bool {
 
 /// 服务检查只更新状态徽标，不能占住事件：交给后台任务跑，事件处理立即返回，
 /// 检查期间「查询订单」「用 AstroBox 账号激活」照常响应。`reschedule` 只在
-/// 定时链路上为真，手动触发（回到在线模式）不再另起一条每分钟的检查链。
+/// 定时链路上为真，手动重新检测或回到在线模式不再另起每分钟的检查链。
 fn spawn_probe(reschedule: bool) {
     if reschedule {
         // 先排下一轮：本轮无论多慢、成败，每分钟复查都不会断。
         let _ = timer::set_timeout(SERVICE_CHECK_DELAY_MS, SERVICE_CHECK_PAYLOAD);
     }
+    if !should_probe_service() { return; }
     if STATE.with(|state| std::mem::replace(&mut state.borrow_mut().service_probe_running, true)) {
         return;
     }
-    wit_bindgen::spawn(async {
-        probe_service().await;
-        STATE.with(|state| state.borrow_mut().service_probe_running = false);
+    let revision = STATE.with(|state| state.borrow().service_revision);
+    if STATE.with(|state| state.borrow().service_reason_visible) { render(); }
+    wit_bindgen::spawn(async move {
+        let result = check_service().await;
+        finish_probe(revision, result);
     });
 }
 
-async fn probe_service() {
-    if !should_probe_service() { return; }
+fn finish_probe(revision: u32, result: Result<Vec<Notice>, ServiceError>) {
+    let (current, visible) = STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        s.service_probe_running = false;
+        (s.service_revision == revision, s.service_reason_visible)
+    });
     let mut changed = false;
-    let result = check_service().await.map(|notices| {
+    let result = result.map(|notices| {
         STATE.with(|state| {
             let mut s = state.borrow_mut();
             changed = notices != s.notices;
             s.notices = notices;
         });
     });
-    if update_service(result) || changed { render(); }
+    if current && should_probe_service() {
+        changed |= update_service(result);
+    }
+    if changed || visible { render(); }
 }
 
 fn should_probe_service() -> bool {
@@ -2181,6 +2194,9 @@ fn dispatch_ui(id: &str, event: ui::Event, payload: &str) -> UiFollow {
             _ => return UiFollow::None,
         }
     }
+    if id == "service-recheck" {
+        return UiFollow::Probe;
+    }
     if id == "cancel" {
         reset_order();
         return UiFollow::None;
@@ -2805,6 +2821,31 @@ mod tests {
     }
 
     #[test]
+    fn single_timeout_does_not_announce_an_outage() {
+        super::STATE.with(|state| *state.borrow_mut() = super::State::default());
+        super::update_service(Err(super::ServiceError::Network(super::net::NetError::Timeout)));
+        super::STATE.with(|state| {
+            let s = state.borrow();
+            assert_eq!(s.service_status, super::ServiceStatus::Unstable);
+            assert!(!s.service_reason_visible);
+        });
+    }
+
+    #[test]
+    fn late_probe_timeout_cannot_override_successful_online_request() {
+        super::STATE.with(|state| *state.borrow_mut() = super::State::default());
+        super::update_service(Ok(()));
+        let revision = super::STATE.with(|state| state.borrow().service_revision);
+        super::update_service(Ok(()));
+        super::finish_probe(revision, Err(super::ServiceError::Network(super::net::NetError::Timeout)));
+        super::STATE.with(|state| {
+            let s = state.borrow();
+            assert_eq!(s.service_status, super::ServiceStatus::Healthy);
+            assert!(!s.service_reason_visible);
+        });
+    }
+
+    #[test]
     fn service_probe_distinguishes_readiness_from_a_valid_http_response() {
         super::parse_service_config(200, br#"{"verificationEnabled":true}"#).unwrap();
         assert!(super::parse_service_config(200, br#"{"verificationEnabled":false}"#).is_err());
@@ -2838,7 +2879,7 @@ mod tests {
                 ..Default::default()
             };
         });
-        super::update_service(Err("爱发电服务暂时不可用".into()));
+        super::update_service(Err(super::ServiceError::Server("爱发电服务暂时不可用".into())));
         super::STATE.with(|state| {
             let s = state.borrow();
             assert_eq!(s.service_status, super::ServiceStatus::Unavailable);
@@ -2851,7 +2892,7 @@ mod tests {
         assert!(!super::STATE.with(|state| state.borrow().service_reason_visible));
         super::dispatch_ui(super::SERVICE_STATUS_EVENT, super::ui::Event::Click, "");
         assert!(super::STATE.with(|state| state.borrow().service_reason_visible));
-        assert!(!super::update_service(Err("爱发电服务暂时不可用".into())));
+        assert!(!super::update_service(Err(super::ServiceError::Server("爱发电服务暂时不可用".into()))));
         assert!(super::STATE.with(|state| state.borrow().service_reason_visible));
         super::update_service(Ok(()));
         super::STATE.with(|state| {
@@ -2975,14 +3016,14 @@ mod tests {
     #[test]
     fn service_failure_shows_details_and_keeps_them_collapsed_until_recovery() {
         super::STATE.with(|state| *state.borrow_mut() = super::State::default());
-        super::update_service(Err("network".into()));
+        super::update_service(Err(super::ServiceError::Server("maintenance".into())));
         assert!(super::STATE.with(|state| state.borrow().service_reason_visible));
         super::toggle_service_reason();
-        super::update_service(Err("network again".into()));
+        super::update_service(Err(super::ServiceError::Server("still unavailable".into())));
         super::STATE.with(|state| {
             let s = state.borrow();
             assert!(!s.service_reason_visible);
-            assert_eq!(s.service_reason, "network again");
+            assert_eq!(s.service_reason, "still unavailable");
         });
         super::update_service(Ok(()));
         super::STATE.with(|state| {
@@ -2991,7 +3032,7 @@ mod tests {
             assert_eq!(s.service_reason, "");
             assert_eq!(s.service_status, super::ServiceStatus::Healthy);
         });
-        super::update_service(Err("new outage".into()));
+        super::update_service(Err(super::ServiceError::Server("new outage".into())));
         assert!(super::STATE.with(|state| state.borrow().service_reason_visible));
         super::dispatch_ui("offline-activate", super::ui::Event::Click, "");
         assert!(super::STATE.with(|state| state.borrow().offline.is_some()));
@@ -2999,12 +3040,12 @@ mod tests {
     }
 
     #[test]
-    fn offline_error_link_never_interrupts_license_installation() {
+    fn offline_menu_never_interrupts_license_installation() {
         super::STATE.with(|state| *state.borrow_mut() = super::State {
             pending: Some(pending_at(super::Phase::Installing, None, false)),
             ..Default::default()
         });
-        super::update_service(Err("network".into()));
+        super::update_service(Err(super::ServiceError::Network(super::net::NetError::Connect)));
         super::dispatch_ui("offline-activate", super::ui::Event::Click, "");
         super::STATE.with(|state| {
             let s = state.borrow();
