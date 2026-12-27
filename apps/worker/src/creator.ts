@@ -216,31 +216,53 @@ export async function creatorData(
       const ids = JSON.stringify(products.flatMap((p) => p.planIds));
       const { results } = await db
         .prepare(
-          `WITH ids AS (SELECT plan_id FROM sales_orders WHERE payment_status=2 AND plan_id<>'' UNION SELECT value FROM json_each(?1) UNION SELECT plan_id FROM afdian_plans)
- SELECT ids.plan_id,coalesce(p.name,max(o.title),'') name,p.description,p.price_cents,p.skus,p.synced_at,count(o.order_no) orders,sum(o.amount_cents) cents FROM ids LEFT JOIN afdian_plans p USING(plan_id) LEFT JOIN sales_orders o ON o.plan_id=ids.plan_id AND o.payment_status=2 GROUP BY ids.plan_id HAVING instr(lower(ids.plan_id||coalesce(p.name,max(o.title),'')||coalesce(p.skus,'')),lower(?2)) ORDER BY orders DESC,ids.plan_id LIMIT 21 OFFSET ?3`,
+          `WITH ids AS (
+            SELECT plan_id FROM sales_orders WHERE payment_status=2 AND plan_id<>''
+            UNION SELECT value FROM json_each(?1) UNION SELECT plan_id FROM afdian_plans
+            UNION SELECT plan_id FROM astrobox_plans
+          )
+          SELECT ids.plan_id,coalesce(nullif(p.name,''),a.title,max(o.title),'') name,
+            p.description,p.price_cents,p.skus,p.synced_at,count(o.order_no) orders,sum(o.amount_cents) cents,
+            a.title relay_title,a.sku_ids relay_skus,
+            coalesce(p.product_type,(SELECT max(product_type) FROM afdian_orders WHERE plan_id=ids.plan_id)) product_type
+          FROM ids LEFT JOIN afdian_plans p USING(plan_id) LEFT JOIN astrobox_plans a USING(plan_id)
+          LEFT JOIN sales_orders o ON o.plan_id=ids.plan_id AND o.payment_status=2 GROUP BY ids.plan_id
+          HAVING instr(lower(ids.plan_id||coalesce(p.name,'')||coalesce(a.title,'')||coalesce(max(o.title),'')||coalesce(p.skus,'')||coalesce(a.sku_ids,'')),lower(?2))
+          ORDER BY orders DESC,ids.plan_id LIMIT 21 OFFSET ?3`,
         )
         .bind(ids, query, offset)
-        .all<{ plan_id: string; skus: string | null }>();
-      const items = results.slice(0, 20).map((plan) => {
+        .all<{
+          plan_id: string;
+          skus: string | null;
+          relay_title: string | null;
+          relay_skus: string | null;
+          product_type: number | null;
+        }>();
+      const items = results.slice(0, 20).map(({ relay_title, relay_skus, product_type, ...plan }) => {
         const skus: { id: string; name: string }[] = JSON.parse(
           plan.skus ?? "[]",
         );
         const applications = products
           .filter((p) => p.planIds.includes(plan.plan_id))
           .map((p) => p.productName);
+        const relay = applications.length ? null : relay_title;
+        const allowed = relay_skus ? new Set(relay_skus.split(",")) : null;
         return {
           ...plan,
-          applications,
+          kind: applications.length ? "kovela" : relay ? "astrobox" : product_type === 0 ? "member" : "none",
+          applications: relay ? [relay] : applications,
           skus: skus.map((s) => ({
             ...s,
-            matches: identify({
-              out_trade_no: "",
-              user_id: "",
-              status: 2,
-              plan_id: plan.plan_id,
-              total_amount: "0",
-              sku_detail: [{ sku_id: s.id, name: s.name, count: 1 }],
-            }),
+            matches: relay
+              ? (!allowed || allowed.has(s.id) ? [relay] : [])
+              : identify({
+                  out_trade_no: "",
+                  user_id: "",
+                  status: 2,
+                  plan_id: plan.plan_id,
+                  total_amount: "0",
+                  sku_detail: [{ sku_id: s.id, name: s.name, count: 1 }],
+                }).map((match) => match.name),
           })),
         };
       });

@@ -2,6 +2,7 @@ import type AfdianService from "@kovela/afdian";
 import { AfdianError, type AfdianOrder } from "@kovela/afdian";
 import type { ProductConfig } from "@kovela/protocol";
 import { HttpError } from "./http";
+import { sponsorAvatarSource } from "./sponsors";
 
 type Mapping = { id: string; name: string; edition: string | null };
 type Identify = (order: AfdianOrder) => Mapping[];
@@ -34,6 +35,11 @@ function timestamp(value: unknown) {
 }
 function object(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function productType(value: unknown) {
+  if (value === 0 || value === "0") return 0;
+  if (value === 1 || value === "1") return 1;
+  return null;
 }
 function skuList(input: unknown) {
   if (!Array.isArray(input)) return [];
@@ -68,10 +74,6 @@ export function orderSnapshot(
   )
     return [];
   const buyer = o.user_id.toLowerCase();
-  const type = o.product_type;
-  const productType = type === 0 || type === "0" || type === 1 || type === "1"
-    ? Number(type)
-    : null;
   return [
     db
       .prepare(
@@ -100,7 +102,7 @@ export function orderSnapshot(
         Number(!!o.redeem_id),
         JSON.stringify(skuList(o.sku_detail)),
         JSON.stringify(matches),
-        productType,
+        productType(o.product_type),
       ),
   ];
 }
@@ -127,12 +129,17 @@ function sponsorSnapshot(db: D1Database, row: Record<string, unknown>) {
   return [
     db
       .prepare(
-        `INSERT OR REPLACE INTO afdian_sponsors(buyer_id,name,avatar,nominal_cents,first_pay,last_pay,current_plan,plans,synced_at) VALUES(?,?,?,?,?,?,?,?,unixepoch())`,
+        `INSERT OR REPLACE INTO afdian_sponsors(buyer_id,name,avatar,nominal_cents,first_pay,last_pay,current_plan,plans,synced_at,avatar_key)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,unixepoch(),
+           CASE WHEN ?3<>'' THEN coalesce(
+             (SELECT avatar_key FROM afdian_sponsors WHERE buyer_id=?1 AND avatar=?3),
+             lower(hex(randomblob(16)))
+           ) END)`,
       )
       .bind(
         u.user_id.toLowerCase(),
         clean(u.name),
-        /^https:\/\/[\w.-]+\.afdiancdn\.com\//i.test(avatar) ? avatar : "",
+        sponsorAvatarSource.test(avatar) ? avatar : "",
         cents(row.all_sum_amount),
         timestamp(row.first_pay_time ?? row.create_time),
         timestamp(row.last_pay_time),
@@ -254,7 +261,7 @@ export async function importStep(
       more = rows.length > 10;
     } else {
       const ids = JSON.stringify(products.flatMap((p) => p.planIds));
-      const plans = `SELECT plan_id FROM afdian_orders WHERE plan_id<>'' UNION SELECT value FROM json_each(?1) UNION SELECT plan_id FROM purchases WHERE payment_status=2 AND plan_id<>''`;
+      const plans = `SELECT plan_id FROM afdian_orders WHERE plan_id<>'' UNION SELECT value FROM json_each(?1) UNION SELECT plan_id FROM purchases WHERE payment_status=2 AND plan_id<>'' UNION SELECT plan_id FROM astrobox_plans`;
       if (!cursor)
         total = await db
           .prepare(`SELECT count(*) n FROM (${plans})`)
@@ -274,7 +281,7 @@ export async function importStep(
           const p = await api.plan(id);
           await db
             .prepare(
-              `INSERT OR REPLACE INTO afdian_plans(plan_id,name,description,price_cents,skus,synced_at) VALUES(?,?,?,?,?,unixepoch())`,
+              `INSERT OR REPLACE INTO afdian_plans(plan_id,name,description,price_cents,skus,synced_at,product_type) VALUES(?,?,?,?,?,unixepoch(),?)`,
             )
             .bind(
               id,
@@ -282,6 +289,7 @@ export async function importStep(
               clean(p.desc, 1500),
               cents(p.price),
               JSON.stringify(skuList(p.skus)),
+              productType(p.product_type),
             )
             .run();
           saved = 1;

@@ -1,3 +1,8 @@
+import { HttpError } from "./http";
+
+export const sponsorAvatarSource = /^https:\/\/[\w.-]+\.afdiancdn\.com\//i;
+const avatarPrefix = "/api/sponsors/avatars/";
+
 // Only count verified Afdian purchases. A sponsor profile alone can be a redemption.
 const classified = `WITH classified AS (
         SELECT o.buyer_id, o.buyer_name,
@@ -27,21 +32,49 @@ export async function publicSponsors(db: D1Database) {
         SELECT buyer_id, max(tier) tier, max(buyer_name) order_name
         FROM classified WHERE tier IS NOT NULL GROUP BY buyer_id
       ), names AS (
-        SELECT tier, coalesce(nullif(s.name, ''), order_name) nickname
+        SELECT tier, coalesce(nullif(s.name, ''), order_name) nickname,
+          CASE WHEN length(s.name) >= 2 THEN s.avatar_key END avatar_key
         FROM buyers LEFT JOIN afdian_sponsors s USING(buyer_id)
       )
-      SELECT tier, CASE WHEN length(nickname) >= 2 THEN substr(nickname, 1, 1) || '***' ||
+      SELECT tier, avatar_key, CASE WHEN length(nickname) >= 2 THEN substr(nickname, 1, 1) || '***' ||
         CASE WHEN length(nickname) > 2 THEN substr(nickname, -1) ELSE '' END END AS masked
       FROM names ORDER BY masked COLLATE NOCASE`,
     )
-    .all<{ tier: 1 | 2; masked: string | null }>();
+    .all<{ tier: 1 | 2; masked: string | null; avatar_key: string | null }>();
 
-  const members = { names: [] as string[], anonymous: 0 };
-  const buyers = { names: [] as string[], anonymous: 0 };
-  for (const { tier, masked } of results) {
+  type Group = { items: { name: string; avatar: string | null }[]; anonymous: number };
+  const members: Group = { items: [], anonymous: 0 };
+  const buyers: Group = { items: [], anonymous: 0 };
+  for (const { tier, masked, avatar_key } of results) {
     const group = tier === 2 ? members : buyers;
-    if (masked) group.names.push(masked);
+    if (masked) group.items.push({ name: masked, avatar: avatar_key ? avatarPrefix + avatar_key : null });
     else group.anonymous++;
   }
   return { members, buyers };
+}
+
+export async function sponsorAvatar(
+  db: D1Database,
+  path: string,
+  headers: Headers,
+  transport: typeof fetch,
+) {
+  const key = path.slice(avatarPrefix.length);
+  if (!/^[a-f0-9]{32}$/.test(key)) throw new HttpError(404, "NOT_FOUND", "头像不存在。");
+  // A previously issued URL must stop working if the buyer no longer qualifies.
+  const url = await db.prepare(`${classified}
+    SELECT s.avatar FROM afdian_sponsors s WHERE s.avatar_key=? AND length(s.name)>=2
+    AND EXISTS (SELECT 1 FROM classified c WHERE c.buyer_id=s.buyer_id AND c.tier IS NOT NULL)`)
+    .bind(key).first<string>("avatar");
+  if (!url || !sponsorAvatarSource.test(url)) throw new HttpError(404, "NOT_FOUND", "头像不存在。");
+  const image = await transport(url, { redirect: "manual", signal: AbortSignal.timeout(6000) });
+  const type = image.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (image.status !== 200 || !type || !/^image\/(jpeg|png|webp|gif|avif)$/.test(type)) {
+    await image.body?.cancel();
+    throw new HttpError(502, "AVATAR", "头像暂时不可用。");
+  }
+  headers.set("Content-Type", type);
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  headers.set("Cache-Control", "private, max-age=3600");
+  return new Response(image.body, { headers });
 }

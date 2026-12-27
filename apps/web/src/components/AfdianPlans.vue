@@ -11,15 +11,22 @@ interface Plan {
   synced_at: number;
   orders: number;
   cents: number | null;
+  kind: "kovela" | "astrobox" | "member" | "none";
   applications: string[];
   skus: {
     id: string;
     name: string;
     price: number | null;
     stock: number | null;
-    matches: { id: string; name: string }[];
+    matches: string[];
   }[];
 }
+const labels = {
+  kovela: "Kovela 授权",
+  astrobox: "AstroBox 授权",
+  member: "会员赞助方案",
+  none: "未关联应用",
+};
 const { busy, error, page, run, call } = useAdmin();
 const query = ref(""),
   result = ref<{ items: Plan[]; more: boolean }>();
@@ -44,16 +51,15 @@ onMounted(() => load());
         ><button type="button" @click="$emit('sync')">前往同步</button>
       </div>
       <p class="muted">
-        按交易记录与已配置方案识别。当前售价和库存仅供参考，授权档位仍按 Worker
-        商品配置生效。
+        按 Kovela 商品配置和 AstroBox 转发规则识别授权。会员方案不签发应用授权。售价和库存仅供参考。
       </p>
     </form>
     <section v-for="p in result?.items" :key="p.plan_id" class="card">
       <div class="row">
         <h2>{{ p.name || "未取得方案名称" }}</h2>
-        <span class="badge">{{
-          p.applications.join("、") || "未关联应用"
-        }}</span>
+        <span :class="p.kind === 'none' ? 'muted' : 'badge'">
+          {{ labels[p.kind] }}<template v-if="p.applications.length"> · {{ p.applications.join("、") }}</template>
+        </span>
       </div>
       <p class="mono">{{ p.plan_id }}</p>
       <p v-if="p.description">{{ p.description }}</p>
@@ -83,7 +89,8 @@ onMounted(() => load());
               </td>
               <td>{{ money(s.price) }}</td>
               <td>{{ s.stock ?? "—" }}</td>
-              <td>{{ s.matches.map((m) => m.name).join("、") || "未匹配" }}</td>
+              <td v-if="s.matches.length">{{ labels[p.kind] }} · {{ s.matches.join("、") }}</td>
+              <td v-else class="muted">{{ p.kind === 'member' ? labels.member : '未匹配' }}</td>
             </tr>
           </tbody>
         </table>

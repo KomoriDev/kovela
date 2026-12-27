@@ -1001,10 +1001,22 @@ test('public thanks count paid members before app and watch face buyers, without
     paid(10, '其他商品', { plan_id: 'e'.repeat(32) }), paid(11, '其他型号', { plan_id: facePlan }),
     paid(12, '星', member), paid(13, '类型缺失', { ...member, product_type: undefined }),
   ].map((o, i) => ({ ...o, out_trade_no: `2026122712345678${i}` }));
-  const profiles = [{ user: { user_id: history[0].user_id, name: '新昵称' } }];
-  const worker = createWorker(async url => Response.json({ ec: 200, data: {
-    list: String(url).endsWith('/query-sponsor') ? profiles : history, total_page: 1,
-  } }));
+  const source = `https://pic1.afdiancdn.com/user/${history[0].user_id}/avatar/test.png`;
+  const profiles = [
+    { user: { user_id: history[0].user_id, name: '新昵称', avatar: source } },
+    { user: { user_id: history[2].user_id, name: '蓝天', avatar: 'https://pic.afdiancdn.com.example.org/avatar.png' } },
+    { user: { user_id: history[13].user_id, name: '星', avatar: source } },
+  ];
+  let image = new Response('image bytes', { headers: { 'Content-Type': 'image/png', 'X-Source': source } });
+  const worker = createWorker(async (url, init) => {
+    if (String(url) === source) {
+      assert.equal(init?.redirect, 'manual');
+      return image;
+    }
+    return Response.json({ ec: 200, data: {
+      list: String(url).endsWith('/query-sponsor') ? profiles : history, total_page: 1,
+    } });
+  });
   async function sync(kind: string) {
     const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/admin/syncStart', {
       method: 'POST', headers: { Authorization: `Bearer ${env.ADMIN_KEY}`, 'Content-Type': 'application/json' },
@@ -1020,25 +1032,95 @@ test('public thanks count paid members before app and watch face buyers, without
     const total = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors/count'), env);
     assert.equal(total.status, 200);
     assert.deepEqual(await total.json(), {
-      count: members.names.length + members.anonymous + buyers.names.length + buyers.anonymous,
+      count: members.items.length + members.anonymous + buyers.items.length + buyers.anonymous,
     });
     return result;
   }
   await sync('sponsors');
-  assert.deepEqual(await sponsors(), { members: { names: [], anonymous: 0 }, buyers: { names: [], anonymous: 0 } });
+  assert.deepEqual(await sponsors(), { members: { items: [], anonymous: 0 }, buyers: { items: [], anonymous: 0 } });
   await sync('orders');
-  assert.deepEqual(await sponsors(), {
-    members: { names: ['新***称', '阿***星'], anonymous: 1 },
-    buyers: { names: ['蓝***', '蓝***'], anonymous: 1 },
+  const list = await sponsors();
+  const avatar = list.members.items[0].avatar;
+  assert.match(avatar, /^\/api\/sponsors\/avatars\/[a-f0-9]{32}$/);
+  assert.ok(!avatar.includes(history[0].user_id));
+  const memberProfile = { name: '新***称', avatar };
+  const star = { name: '阿***星', avatar: null }, blue = { name: '蓝***', avatar: null };
+  assert.deepEqual(list, {
+    members: { items: [memberProfile, star], anonymous: 1 },
+    buyers: { items: [blue, blue], anonymous: 1 },
   });
+  const getAvatar = () => worker.fetch(new Request(env.PUBLIC_ORIGIN + avatar), env);
+  const picture = await getAvatar();
+  assert.equal(picture.headers.get('content-type'), 'image/png');
+  assert.equal(picture.headers.get('x-source'), null);
+  assert.equal(await picture.text(), 'image bytes');
+  image = Response.redirect('https://example.com/private');
+  const redirect = await getAvatar();
+  assert.equal(redirect.status, 502);
+  assert.equal(redirect.headers.get('location'), null);
+  image = new Response('<svg/>', { headers: { 'Content-Type': 'image/svg+xml' } });
+  assert.equal((await getAvatar()).status, 502);
+  await sync('sponsors');
   history[0].status = 3;
   await sync('orders');
   assert.deepEqual(await sponsors(), {
-    members: { names: ['阿***星'], anonymous: 1 },
-    buyers: { names: ['新***称', '蓝***', '蓝***'], anonymous: 1 },
+    members: { items: [star], anonymous: 1 },
+    buyers: { items: [memberProfile, blue, blue], anonymous: 1 },
   });
+  history[1].status = 3;
+  await sync('orders');
+  assert.equal((await getAvatar()).status, 404);
+  profiles[0].user.avatar = 'https://pic1.afdiancdn.com/changed.png';
+  history[0].status = 2;
+  await sync('sponsors');
+  await sync('orders');
+  assert.notEqual((await sponsors()).members.items[0].avatar, avatar);
+  assert.equal((await getAvatar()).status, 404);
 });
 
+test('admin distinguishes AstroBox plans and SKU filters from local licenses and memberships', async t => {
+  const { db, env } = await fixture(t);
+  await migrateAll(db);
+  env.ADMIN_KEY = 'e'.repeat(64);
+  const face = '1'.repeat(32), member = '2'.repeat(32), other = '3'.repeat(32);
+  const first = '4'.repeat(32), second = '5'.repeat(32);
+  const worker = createWorker(async (url, init) => {
+    assert.ok(String(url).endsWith('/query-plan'));
+    const { plan_id } = JSON.parse(JSON.parse(String(init?.body)).params);
+    return Response.json({ ec: 200, data: { plan: {
+      plan_id, name: '爱发电商品', product_type: plan_id === member ? '0' : 1,
+      skus: (plan_id === plan ? ['sku-a', 'sku-b'] : [first, second]).map(sku_id => ({ sku_id })),
+    } } });
+  });
+  async function admin(action: string, body: object = {}) {
+    const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/admin/' + action, {
+      method: 'POST', headers: { Authorization: `Bearer ${env.ADMIN_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }), env);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  await admin('relaySave', { id: face, title: '表情球', skus: first });
+  const findFace = async () => (await admin('plans', { query: '表情球' })).items[0];
+  assert.equal((await findFace()).kind, 'astrobox', 'no orders or imported details required');
+  await db.prepare(`INSERT INTO purchases(order_no,buyer_id,plan_id,payment_status,updated_at)
+    VALUES(?,?,?,2,1),(?,?,?,2,1)`).bind(orderNo, buyer, member, bundleNo, buyer, other).run();
+  await admin('syncStart', { kind: 'plans' });
+  for (let i = 0; i < 3; i++) await admin('syncStep');
+  const plans = (await admin('plans')).items;
+  const byId = (id: string) => plans.find((p: { plan_id: string }) => p.plan_id === id);
+  assert.equal(byId(member).kind, 'member');
+  assert.equal(byId(other).kind, 'none');
+  assert.equal(byId(plan).kind, 'kovela');
+  assert.deepEqual(byId(plan).skus.map(s => s.matches), [['坦克动荡'], ['阅读器']]);
+  assert.deepEqual((await findFace()).applications, ['表情球']);
+  assert.deepEqual((await findFace()).skus.map(s => s.matches), [['表情球'], []]);
+  await admin('relaySave', { id: face, title: '表情球', skus: '' });
+  assert.deepEqual((await findFace()).skus.map(s => s.matches), [['表情球'], ['表情球']]);
+  await admin('relayRemove', { id: face });
+  assert.equal((await admin('plans', { query: face })).items[0].kind, 'none');
+  assert.equal(await db.prepare('SELECT count(*) n FROM entitlements').first('n'), 0);
+});
 test('history backfill is idempotent, retains zero-price orders and never delivers purchases', async t => {
   const { db, env } = await fixture(t);
   env.ADMIN_KEY = 'e'.repeat(64);

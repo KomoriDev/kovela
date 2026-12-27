@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, shallowRef } from "vue";
-import { Crown, Heart, Watch } from "lucide-vue-next";
+import { onMounted, reactive, ref } from "vue";
+import { Crown, Heart, UserRound, Watch } from "lucide-vue-next";
 
-type Group = { names: string[]; anonymous: number };
+type Group = { items: { name: string; avatar: string | null }[]; anonymous: number };
 const tiers = [
   { key: "members", title: "会员赞助者", caption: "Members", icon: Crown },
   { key: "buyers", title: "表盘与快应用支持者", caption: "Watch faces & apps", icon: Watch },
 ] as const;
-const sponsors = shallowRef<Record<"members" | "buyers", Group>>();
+const sponsors = ref<Record<"members" | "buyers", Group>>();
 const failed = ref(false);
 const batch = 24;
 const visible = reactive({ members: batch, buyers: batch });
@@ -47,22 +47,27 @@ onMounted(load);
               <p class="eyebrow">{{ caption }}</p>
               <h2>{{ title }}</h2>
             </div>
-            <span class="count"><b class="latin">{{ sponsors[key].names.length + sponsors[key].anonymous }}</b> 位</span>
+            <span class="count"><b class="latin">{{ sponsors[key].items.length + sponsors[key].anonymous }}</b> 位</span>
           </div>
-          <ul v-if="sponsors[key].names.length">
-            <li v-for="n in Math.min(visible[key], sponsors[key].names.length)" :key="n">
-              <bdi>{{ sponsors[key].names[n - 1] }}</bdi>
+          <ul v-if="sponsors[key].items.length">
+            <li v-for="(person, index) in sponsors[key].items.slice(0, visible[key])" :key="index">
+              <span class="avatar" aria-hidden="true">
+                <img v-if="person.avatar" :src="person.avatar" loading="lazy" decoding="async"
+                  alt="" referrerpolicy="no-referrer" @error="person.avatar = null" />
+                <UserRound v-else />
+              </span>
+              <bdi>{{ person.name }}</bdi>
             </li>
           </ul>
           <p v-if="sponsors[key].anonymous" class="note">
             感谢 {{ sponsors[key].anonymous }} 位匿名支持者。
           </p>
-          <p v-else-if="!sponsors[key].names.length" class="note">暂时还没有可展示的名字。</p>
-          <button v-if="visible[key] < sponsors[key].names.length" type="button" @click="visible[key] += batch">
-            显示更多（剩余 {{ sponsors[key].names.length - visible[key] }} 位）
+          <p v-else-if="!sponsors[key].items.length" class="note">暂时还没有可展示的名字。</p>
+          <button v-if="visible[key] < sponsors[key].items.length" type="button" @click="visible[key] += batch">
+            显示更多（剩余 {{ sponsors[key].items.length - visible[key] }} 位）
           </button>
         </section>
-        <p class="note">名单随爱发电订单同步更新，昵称已脱敏，排名不分先后。同一账号只显示一次，购买过会员的朋友列在会员组。</p>
+        <p class="note">头像和名单随爱发电资料与订单同步更新，昵称已脱敏，排名不分先后。同一账号只显示一次，购买过会员的朋友列在会员组。</p>
       </template>
     </div>
   </div>
@@ -133,24 +138,59 @@ h2 { margin: 4px 0 0; font-size: clamp(18px, 2.5vw, 34px); }
 .count { margin-left: auto; gap: 6px; white-space: nowrap; font-size: 14px; }
 .count b { font-size: clamp(28px, 4vw, 48px); }
 ul {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  gap: 16px 12px;
   list-style: none;
   padding: 0;
   margin: 28px 0 0;
 }
-li, button {
-  padding: 10px 18px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--paper);
+li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 15px;
 }
-.members li { background: #ffffff12; border-color: #ffffff26; }
+.members ul { grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); }
+.members li {
+  flex-direction: column;
+  padding: 20px 8px;
+  border: 1px solid #ffffff26;
+  border-radius: 20px;
+  background: #ffffff0d;
+  font-weight: 700;
+  font-size: 17px;
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: #def0f1;
+  color: #287684;
+}
+.members .avatar {
+  width: 64px;
+  height: 64px;
+  border: 3px solid transparent;
+  background: linear-gradient(#253c49, #253c49) padding-box,
+    linear-gradient(140deg, #ffe3a1, #fff6cf 32%, #bc8334 75%, #ffe3a1) border-box;
+  color: #ffe3a1;
+}
+.avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+.avatar svg { width: 52%; height: 52%; }
 .note { margin: 22px 0 0; color: var(--fg-2); font-size: 14px; line-height: 1.8; }
 .members .note { color: #d0e2e4; }
-button { background: transparent; border-color: currentColor; }
+button {
+  padding: 10px 18px;
+  border-radius: 999px;
+  font-size: 15px;
+  background: transparent;
+  border: 1px solid currentColor;
+}
 section button { margin-top: 24px; }
 button:hover { text-decoration: underline; }
 @media (max-width: 720px) {
@@ -160,7 +200,8 @@ button:hover { text-decoration: underline; }
   .lede { max-width: none; }
   section { border-radius: 22px; padding: 22px 16px; }
   .heading .eyebrow { letter-spacing: 0.12em; }
-  ul { gap: 8px; margin-top: 20px; }
-  li { padding: 8px 12px; font-size: 14px; }
+  ul, .members ul { grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 12px 8px; margin-top: 20px; }
+  li { gap: 8px; font-size: 14px; }
+  .members li { padding: 16px 6px; }
 }
 </style>

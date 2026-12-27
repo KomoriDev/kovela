@@ -6,7 +6,7 @@ import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
 import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders } from './afdian-sync';
 import { creatorData, sendSupport } from './creator';
-import { publicSponsors, sponsorCount } from "./sponsors";
+import { publicSponsors, sponsorAvatar, sponsorCount } from "./sponsors";
 import { astroboxRelay, manageRelay } from "./astrobox";
 import AfdianService, {
   AfdianError,
@@ -1829,6 +1829,8 @@ export function createWorker(
       }
       const ctx = new Context();
       try {
+        if (request.method === "GET" && url.pathname.startsWith("/api/sponsors/avatars/"))
+          return await sponsorAvatar(env.DB, url.pathname, headers, providerFetch);
         if (ranking) {
           const method = request.method;
           if (method !== "GET") {
