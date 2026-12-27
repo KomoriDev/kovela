@@ -37,6 +37,7 @@ import {
 } from "../data/rank";
 import { scrollToTarget } from "../motion/smooth";
 import RankShare from "../components/RankShare.vue";
+import MemberAvatar from "../components/MemberAvatar.vue";
 
 const games = shallowRef<RankedGame[]>([]);
 const game = shallowRef<RankedGame>();
@@ -264,16 +265,9 @@ onBeforeUnmount(() => {
                 String(entry.rank).padStart(2, "0")
               }}</span>
               <div class="player">
-                <span class="avatar" aria-hidden="true">
+                <MemberAvatar class="avatar" :src="avatarPath(entry.player)" :badge="entry.player.badge">
                   {{ initial(entry.player.name) }}
-                  <img
-                    v-if="avatarPath(entry.player)"
-                    :key="avatarPath(entry.player)"
-                    :src="avatarPath(entry.player)"
-                    alt=""
-                    @error="($event.target as HTMLImageElement).hidden = true"
-                  />
-                </span>
+                </MemberAvatar>
                 <div class="identity">
                   <bdi :title="entry.player.name">{{ entry.player.name }}</bdi>
                   <bdi class="device-model" :title="sourceModel(entry)">{{ sourceModel(entry) }}</bdi>
@@ -607,25 +601,10 @@ li:is([data-position="1"], [data-position="2"], [data-position="3"]) .number {
   font-weight: 600;
 }
 .avatar {
-  position: relative;
-  display: grid;
-  place-items: center;
-  flex: none;
   width: 40px;
   height: 40px;
-  background: var(--game-tint);
+  --avatar-background: var(--game-tint);
   border: 1px solid var(--line);
-  border-radius: 50%;
-  overflow: hidden;
-}
-.avatar img {
-  position: absolute;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-.avatar img[hidden] {
-  display: none;
 }
 .identity {
   display: grid;

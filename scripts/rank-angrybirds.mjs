@@ -47,6 +47,7 @@ export function angryBirdsPage(script) {
           <text class="mine">{{mine}}</text>
           <div class="line" for="{{rows}}" tid="rank" style="background-color:{{$item.me ? '#fff1b8' : '#ffffff'}};">
             <text class="place" style="background-color:{{$item.rank === 1 ? '#fad10a' : $item.rank === 2 ? '#d6ecff' : $item.rank === 3 ? '#ffe2bf' : '#fff2e8'}};">{{$item.rank}}</text>
+            <image class="member-badge" if="{{$item.badge}}" src="{{'/common/kovela-badges/' + $item.badge + '.png'}}"></image>
             <text class="name" style="color:{{$item.me ? '#ea002a' : '#030516'}};">{{$item.name}}</text>
             <text class="value">{{$item.score}}</text>
             <image class="star" src="/common/a/star-s-on.png"></image>
@@ -87,6 +88,7 @@ ${page.trim()}
 .place { width: 24px; height: 24px; line-height: 20px; border-radius: 12px; border-width: 2px; border-color: #030516; text-align: center; font-size: 12px; font-weight: bold; color: #030516; flex-shrink: 0; }
 .name { flex: 1; margin-left: 6px; margin-right: 4px; lines: 1; text-overflow: ellipsis; font-size: 13px; font-weight: bold; }
 .value { font-size: 14px; font-weight: bold; color: #030516; flex-shrink: 0; }
+.member-badge { width: 17px; height: 17px; margin-left: 4px; flex-shrink: 0; }
 .star { width: 15px; height: 15px; margin-left: 3px; flex-shrink: 0; }
 .tail { width: 100%; flex-shrink: 0; }
 </style>

@@ -3,6 +3,8 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { useAdmin, stamp, mask, exportCsv } from "../admin";
 import Pager from "./ConsolePager.vue";
 import NoticeText from "./NoticeText.vue";
+import type { MemberBadge } from "@kovela/protocol";
+import MemberAvatar from "./MemberAvatar.vue";
 const props = defineProps<{ mode: string }>();
 const { run, busy, call, page, products, error, notice } = useAdmin();
 interface Score {
@@ -12,6 +14,7 @@ interface Score {
   mask_name: number;
   mask_avatar: number;
   avatar_hash: string;
+  badge?: MemberBadge;
   hidden: number;
   suppressed: number;
   banned_until: number;
@@ -23,6 +26,11 @@ interface Score {
   value: number;
   ceiling: number;
   floor: number;
+}
+function scoreAvatar(score: Score) {
+  return score.avatar_hash && !score.hidden && !score.mask_avatar
+    ? `/api/kovela-rank/v1/avatars/${score.avatar_hash}.jpg`
+    : undefined;
 }
 interface Voucher {
   id: number;
@@ -209,7 +217,10 @@ onMounted(() => run(() => load(0)));
         </div>
       </form>
       <form v-if="selected" class="card" @submit.prevent="moderate">
-        <h2>{{ selected.name }} · {{ selected.value }}</h2>
+        <h2 class="row">
+          <MemberAvatar :src="scoreAvatar(selected)" :badge="selected.badge" :size="34" />
+          {{ selected.name }} · {{ selected.value }}
+        </h2>
         <p class="mono">{{ selected.player }}</p>
         <p class="muted">
           隐藏成绩作用于同一次提交的各周期和型号榜，不改变玩家隐私设置。封禁仅暂停提交。
@@ -256,13 +267,8 @@ onMounted(() => run(() => load(0)));
               <tr v-for="s in scores" :key="s.seq">
                 <td>
                   <div class="row">
-                    <img
-                      v-if="s.avatar_hash && !s.hidden && !s.mask_avatar"
-                      :src="`/api/kovela-rank/v1/avatars/${s.avatar_hash}.jpg`"
-                      width="26"
-                      height="26"
-                      alt=""
-                    />{{ s.name }}
+                    <MemberAvatar :src="scoreAvatar(s)" :badge="s.badge" :size="26" />
+                    {{ s.name }}
                   </div>
                   <small
                     >{{ s.hidden ? "玩家私密 " : ""

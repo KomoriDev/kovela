@@ -153,6 +153,7 @@ impl LocalDb {
             name: player.name.clone(),
             // 本地模式没有缩略图：hash 留空，插件界面直接用账号头像地址。
             avatar: player.avatar.clone().map(|url| Avatar { hash: String::new(), url }),
+            badge: None,
         }
     }
 

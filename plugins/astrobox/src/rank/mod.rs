@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod api;
 mod avatar;
+mod badge;
 mod management;
 mod format;
 mod local;
@@ -234,7 +235,13 @@ async fn refresh() {
         None => render(),
     }
     if need_board {
-        load_board().await;
+        load_board(SessionMode::Refresh).await;
+    } else if visible() && with(|s| s.settings.consent) {
+        // 未登记游戏或当前游戏尚无榜单时，仍能刷新、管理本人资料。
+        match session(None, SessionMode::Refresh).await {
+            Ok(_) => { render(); load_portraits(); }
+            Err(refusal) => notify(refusal.message, Tone::Error),
+        }
     }
 }
 
@@ -331,12 +338,53 @@ async fn current_profile(ctx: Option<&Ctx>) -> Result<Profile, Refusal> {
     }
 }
 
-/// 拿一个可用的会话；没有就用账号资料新建。
-async fn session(ctx: Option<&Ctx>, force_new: bool) -> Result<SavedSession, Refusal> {
-    open_session(ctx, force_new, false).await
+#[derive(Clone, Copy, PartialEq)]
+enum SessionMode {
+    Reuse,
+    Refresh,
+    Renew,
+    RemoveAvatar,
 }
 
-async fn open_session(ctx: Option<&Ctx>, force_new: bool, remove_avatar: bool) -> Result<SavedSession, Refusal> {
+fn cache_session(s: &mut State, saved: &mut SavedSession, hidden: bool) {
+    if hidden { saved.player.badge = None; }
+    if hidden != s.settings.hidden {
+        s.board = None;
+    } else if let Some(board) = &mut s.board {
+        if let Some(entry) = board.entries.iter_mut().find(|e| e.player.id == saved.player.id) {
+            entry.player.clone_from(&saved.player);
+        }
+    }
+    s.settings.hidden = hidden;
+    s.settings.session = Some(saved.clone());
+}
+
+// 只应用原账号、原服务上仍然有效的响应。隐藏时不能把之前的徽章带进 welcome。
+fn update_player(s: &mut State, saved: &mut SavedSession, me: api::CurrentPlayer) -> bool {
+    if me.player.id != saved.player.id || s.settings.server != saved.server || !s.settings.consent || s.profile.is_none()
+        || s.settings.session.as_ref() != Some(&*saved) { return false; }
+    if me.hidden != s.settings.hidden || saved.player != me.player {
+        saved.player = me.player;
+        cache_session(s, saved, me.hidden);
+    }
+    true
+}
+
+fn apply_change(mut saved: SavedSession, me: api::CurrentPlayer) -> bool {
+    if !with(|s| {
+        if !update_player(s, &mut saved, me) { return false; }
+        s.board_version += 1;
+        s.loading_board = false;
+        s.board = None;
+        true
+    }) { return false; }
+    save_settings();
+    schedule(TIMER_BOARD, 1);
+    true
+}
+
+/// 拿一个可用的会话；没有就用账号资料新建。
+async fn session(ctx: Option<&Ctx>, mode: SessionMode) -> Result<SavedSession, Refusal> {
     if !with(|s| s.settings.consent) {
         if let Some(ctx) = ctx {
             with(|s| s.consent_asked_by = Some(ctx.game.clone()));
@@ -346,29 +394,48 @@ async fn open_session(ctx: Option<&Ctx>, force_new: bool, remove_avatar: bool) -
     }
     // 复用登录会话，但不能用缓存的账号猜测宿主当前是谁。
     let service = backend();
-    let profile = current_profile(ctx).await?;
+    // 冷启动时手环可能先发 board 或 sync，没有先发 hello。
+    let refresh = mode == SessionMode::Refresh || (ctx.is_some() && with(|s| s.profile.is_none()));
+    let mut profile = current_profile(ctx).await?;
     if service != backend() { return Err(Refusal::new("CONSENT_REQUIRED", "排行榜服务已切换，请重试")); }
     let account = store::account_key(&profile.source, &profile.id);
     let saved = with(|s| {
-        s.settings.session.clone().filter(|saved| {
-            !force_new
+        if refresh && s.settings.server == store::OFFICIAL_SERVER {
+            if let Some(saved) = &mut s.settings.session { saved.player.badge = None; }
+        }
+        s.settings.session.as_ref().filter(|saved| {
+            matches!(mode, SessionMode::Reuse | SessionMode::Refresh)
                 && saved.server == s.settings.server
                 && saved.account == account
                 && saved.expires_at > now_ms() + 60_000
-        })
+        }).cloned()
     });
-    if let Some(saved) = saved {
-        return Ok(saved);
+    if let Some(mut saved) = saved {
+        if !refresh || saved.server != store::OFFICIAL_SERVER { return Ok(saved); }
+        // 令牌有效期长于会员展示状态。刷新和手环 hello 都要取当前资料，即使本人未上榜。
+        if saved.can_manage {
+            match api::current_player(&saved.token).await {
+                Ok(me) => {
+                    if !with(|s| update_player(s, &mut saved, me)) {
+                        return Err(Refusal::new("CONSENT_REQUIRED", "排行榜身份已变更，请重试"));
+                    }
+                    return Ok(saved);
+                }
+                Err(error) if error.status == 401 => {}
+                Err(error) => return Err(Refusal::api(&error)),
+            }
+        }
+        // 同步终端无权 GET /players/me，只能通过会话读取公开资料，不重新上传头像。
+        profile.avatar = None;
     }
-    let backend = backend();
     let share_avatar = with(|s| s.settings.share_avatar);
-    let created = backend.session(&profile, share_avatar, remove_avatar).await.map_err(|e| Refusal::api(&e))?;
-    if backend != crate::rank::backend() || !with(|s| s.settings.consent && s.settings.share_avatar == share_avatar
+    let created = service.session(&profile, share_avatar, mode == SessionMode::RemoveAvatar).await.map_err(|e| Refusal::api(&e))?;
+    if service != backend() || !with(|s| s.settings.consent && s.settings.share_avatar == share_avatar
         && s.profile.as_ref().is_some_and(|p| p.source == profile.source && p.id == profile.id)) {
         return Err(Refusal::new("CONSENT_REQUIRED", "排行榜设置已变更，请重试"));
     }
     let saved = with(|s| {
-        let saved = SavedSession {
+        let mut saved = SavedSession {
             server: s.settings.server.clone(),
             account,
             can_manage: created.can_manage,
@@ -376,15 +443,7 @@ async fn open_session(ctx: Option<&Ctx>, force_new: bool, remove_avatar: bool) -
             expires_at: created.expires_at,
             player: created.player,
         };
-        s.settings.hidden = created.hidden;
-        s.settings.session = Some(saved.clone());
-        if let Some(board) = s.board.as_mut() {
-            for entry in &mut board.entries {
-                if entry.player.id == saved.player.id {
-                    entry.player = saved.player.clone();
-                }
-            }
-        }
+        cache_session(s, &mut saved, created.hidden);
         saved
     });
     save_settings();
@@ -399,7 +458,7 @@ fn player_info(saved: &SavedSession) -> PlayerInfo {
         .map(|avatar| avatar.hash.clone())
         .filter(|hash| protocol::is_avatar_hash(hash))
         .unwrap_or_default();
-    PlayerInfo { name: saved.player.name.clone(), avatar: hash }
+    PlayerInfo { name: saved.player.name.clone(), avatar: hash, badge: saved.player.badge }
 }
 
 // ───────────────────────────── 手环请求 ─────────────────────────────
@@ -454,7 +513,7 @@ async fn on_hello(message: &Message) {
         .iter()
         .map(|b| protocol::BoardInfo { id: &b.id, name: &b.name, order: &b.order, format: &b.format })
         .collect();
-    let text = match session(Some(&ctx), false).await {
+    let text = match session(Some(&ctx), SessionMode::Refresh).await {
         Ok(saved) => protocol::welcome(&message.id, Ok(()), Some(&player_info(&saved)), Some(&infos)),
         Err(refusal) => protocol::welcome(&message.id, Err((refusal.code, &refusal.message)), None, Some(&infos)),
     };
@@ -491,7 +550,8 @@ async fn on_sync(message: &Message, model: &str, scores: Vec<protocol::WatchScor
 
     let mut attempt = 0;
     let (saved, results) = loop {
-        let saved = match session(Some(&ctx), attempt > 0).await {
+        let mode = if attempt > 0 { SessionMode::Renew } else { SessionMode::Reuse };
+        let saved = match session(Some(&ctx), mode).await {
             Ok(saved) => saved,
             Err(refusal) => {
                 reply(game, protocol::error(&message.id, refusal.code, &refusal.message)).await;
@@ -597,11 +657,12 @@ async fn fetch_avatar(hash: &str) -> Option<Vec<u8>> {
 }
 
 // 仅未开启排行榜时允许匿名看榜。账号读取失败不再被误报为「我还未上榜」。
-async fn read_board(ctx: Option<&Ctx>, game: &str, board: &str, period: &str, limit: u32, around: bool, model: &str) -> Result<Leaderboard, Refusal> {
+#[allow(clippy::too_many_arguments)]
+async fn read_board(ctx: Option<&Ctx>, game: &str, board: &str, period: &str, limit: u32, around: bool, model: &str, mode: SessionMode) -> Result<Leaderboard, Refusal> {
     let signed_in = with(|s| s.settings.consent);
     let mut retry = false;
     loop {
-        let token = if signed_in { Some(session(ctx, retry).await?.token) } else { None };
+        let token = if signed_in { Some(session(ctx, if retry { SessionMode::Renew } else { mode }).await?.token) } else { None };
         match backend().entries(token.as_deref(), game, board, period, limit, around, model, ctx.is_none()).await {
             Err(e) if signed_in && e.status == 401 && !retry => retry = true,
             Err(e) => return Err(Refusal::api(&e)),
@@ -614,7 +675,7 @@ async fn read_board(ctx: Option<&Ctx>, game: &str, board: &str, period: &str, li
 async fn on_board(message: &Message, model: &str, board: &str, period: &str, limit: u32, around: bool, want_avatars: bool, have: &[String]) {
     let ctx = Ctx { id: message.id.clone(), game: message.game.clone() };
     let game = message.game.as_str();
-    let leaderboard = match read_board(Some(&ctx), game, board, period, limit, around, model).await {
+    let leaderboard = match read_board(Some(&ctx), game, board, period, limit, around, model, SessionMode::Reuse).await {
         Ok(leaderboard) => leaderboard,
         Err(refusal) => {
             reply(game, protocol::error(&message.id, refusal.code, &refusal.message)).await;
@@ -628,6 +689,7 @@ async fn on_board(message: &Message, model: &str, board: &str, period: &str, lim
             rank: entry.rank,
             name: entry.player.name.clone(),
             score: entry.value.clone(),
+            badge: entry.player.badge,
             avatar: entry
                 .player
                 .avatar
@@ -706,7 +768,7 @@ fn load_portraits() {
     });
 }
 
-async fn load_board() {
+async fn load_board(mode: SessionMode) {
     let target = with(|s| {
         let game = s.selected_game.clone()?;
         let board = s.selected_board.clone()?;
@@ -716,7 +778,7 @@ async fn load_board() {
     });
     let Some((game, board, period, model, version)) = target else { return };
     render();
-    let result = read_board(None, &game, &board, &period, 50, false, &model).await;
+    let result = read_board(None, &game, &board, &period, 50, false, &model, mode).await;
     if with(|s| s.board_version != version) { return; }
     with(|s| {
         s.loading_board = false;
@@ -756,7 +818,7 @@ async fn load_profile(remove_avatar: bool) {
     if !with(|s| s.settings.consent) {
         return;
     }
-    match open_session(None, true, remove_avatar).await {
+    match session(None, if remove_avatar { SessionMode::RemoveAvatar } else { SessionMode::Renew }).await {
         Ok(saved) => {
             if !saved.can_manage {
                 notify("已关联同一账号的排行榜。管理资料请在设置中恢复凭据。", Tone::Info);
@@ -767,7 +829,7 @@ async fn load_profile(remove_avatar: bool) {
             } else {
                 notify("排行榜资料已同步", Tone::Success);
             }
-            if visible() { load_board().await; }
+            if visible() { load_board(SessionMode::Reuse).await; }
         }
         Err(refusal) => notify(refusal.message, Tone::Error),
     }
@@ -794,7 +856,7 @@ async fn delete_my_data() {
     if !confirm("删除我的数据", "将从排行榜服务删除你在所有游戏里的成绩和进度，无法恢复。", "删除").await {
         return;
     }
-    let saved = match session(None, false).await {
+    let saved = match session(None, SessionMode::Reuse).await {
         Ok(saved) => saved,
         Err(refusal) => return notify(refusal.message, Tone::Error),
     };
@@ -916,6 +978,7 @@ async fn on_click(id: &str) {
             schedule(TIMER_PROFILE, 1);
         }
         "management-export" | "management-restore" => management::handle(id).await,
+        "badge-link" | "badge-remove" => badge::handle(id == "badge-remove").await,
         "avatar-update" | "avatar-remove" if with(|s| s.settings.consent) => {
             with(|s| {
                 s.board_version += 1;
@@ -985,16 +1048,14 @@ async fn on_click(id: &str) {
         },
         "hide-toggle" => {
             let hidden = !with(|s| s.settings.hidden);
-            let saved = match session(None, false).await {
+            let saved = match session(None, SessionMode::Reuse).await {
                 Ok(saved) => saved,
                 Err(refusal) => return notify(refusal.message, Tone::Error),
             };
-            match backend().set_hidden(&saved.token, hidden).await {
-                Ok(()) => {
-                    with(|s| s.settings.hidden = hidden);
-                    save_settings();
+            match backend().set_hidden(&saved, hidden).await {
+                Ok(me) => {
+                    if !apply_change(saved, me) { return; }
                     notify(if hidden { "你已从所有榜单隐藏，成绩仍会继续保存" } else { "你已重新出现在榜单上" }, Tone::Success);
-                    schedule(TIMER_BOARD, 1);
                 }
                 Err(error) => notify(format!("设置失败：{}", error.message), Tone::Error),
             }
@@ -1009,7 +1070,7 @@ pub(super) async fn on_timer(body: &str) {
     if !visible() && (body != TIMER_REFRESH || !with(|s| s.settings.consent)) { return; }
     match body {
         TIMER_REFRESH => refresh().await,
-        TIMER_BOARD => load_board().await,
+        TIMER_BOARD => load_board(SessionMode::Reuse).await,
         TIMER_PROFILE => load_profile(false).await,
         TIMER_REMOVE_AVATAR => load_profile(true).await,
         _ => {}
@@ -1036,6 +1097,8 @@ pub(super) fn visible() -> bool { with(|s| s.root.is_some()) }
 pub(super) fn open(root: String) {
     with(|s| {
         s.root = Some(root);
+        s.profile = None;
+        s.board = None;
     });
     render();
     schedule(TIMER_REFRESH, 1);
@@ -1072,6 +1135,40 @@ mod tests {
         assert!(valid_server("local"));
         assert!(valid_server("https://rank.example.com/v1"));
         assert!(!valid_server("rank.example.com"));
+    }
+
+    #[test]
+    fn badge_management_and_refresh_are_scoped_to_the_official_account() {
+        let mut state = State::default();
+        state.profile = Some(Profile { id: "1".into(), source: "host".into(), name: "A".into(), username: None, avatar: None });
+        state.settings.consent = true;
+        assert!(state.settings.accept_account("host", "1"));
+        let mut saved = SavedSession {
+            server: store::OFFICIAL_SERVER.into(), account: store::account_key("host", "1"), can_manage: true,
+            token: "one".into(), expires_at: 100,
+            player: api::Player { id: "alice".into(), name: "A".into(), avatar: None, badge: Some(6) },
+        };
+        state.settings.server = saved.server.clone();
+        cache_session(&mut state, &mut saved, false);
+        assert_eq!(player_info(&saved).badge, Some(6));
+        let hidden = api::CurrentPlayer { player: saved.player.clone(), hidden: true };
+        assert!(update_player(&mut state, &mut saved, hidden));
+        assert_eq!(player_info(&saved).badge, None);
+        assert!(badge::manager(&state).is_some()); // 隐藏时仍可解绑。
+        state.settings.session.as_mut().unwrap().can_manage = false;
+        assert!(badge::manager(&state).is_none());
+        state.settings.session = Some(SavedSession { account: store::account_key("host", "2"), ..saved.clone() });
+        assert!(badge::manager(&state).is_none());
+        let stale = api::CurrentPlayer { player: saved.player.clone(), hidden: false };
+        assert!(!update_player(&mut state, &mut saved, stale));
+        for server in ["local", "https://rank.example.com/v1", "https://kovela.komoridevs.icu/api/kovela-rank/v1/other"] {
+            state.settings.server = server.into();
+            state.settings.session = Some(SavedSession { server: server.into(), ..saved.clone() });
+            assert!(badge::manager(&state).is_none());
+            let stale = api::CurrentPlayer { player: api::Player { badge: Some(6), ..saved.player.clone() }, hidden: false };
+            assert!(!update_player(&mut state, &mut saved, stale));
+            assert!(state.settings.hidden);
+        }
     }
 
     #[test]

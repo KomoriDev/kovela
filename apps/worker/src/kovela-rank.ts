@@ -1,3 +1,5 @@
+import type { MemberBadge } from "@kovela/protocol";
+import { equipBadge, rankBadge } from "./sponsors";
 import { digest, HttpError, randomToken } from "./http";
 import { serveAvatar, updateAvatar } from "./rank-avatar";
 import { rankGame, rankGames, type Game } from "./rank-catalog";
@@ -7,7 +9,7 @@ export const rankPrefix = "/api/kovela-rank/v1";
 const day = 86_400_000;
 
 type Body = Record<string, unknown>;
-type Player = { id: string; name: string; hidden: number; avatar_hash: string | null };
+type Player = { id: string; name: string; hidden: number; avatar_hash: string | null; badge?: MemberBadge | null };
 type SignedIn = Player & { can_manage: number; banned_until: number };
 
 function requireManager(player: SignedIn) {
@@ -20,7 +22,7 @@ function publicPlayer(player: Player, origin: string) {
   const avatar = !hidden && hash
     ? { url: `${origin}${rankPrefix}/avatars/${hash}.jpg`, hash }
     : undefined;
-  return { id, name, avatar };
+  return { id, name, avatar, badge: hidden ? undefined : player.badge ?? undefined };
 }
 const object = (v: unknown): v is Body =>
   !!v && typeof v === "object" && !Array.isArray(v);
@@ -96,7 +98,8 @@ async function session(db: D1Database, body: Body, origin: string) {
     db.prepare(`UPDATE rank_players SET name=?,token_hash=?,expires_at=?
         WHERE account_hash=? AND owner_hash=? AND token_hash<>?`)
       .bind(name, tokenHash, expiresAt, account, owner, tokenHash),
-    db.prepare(`SELECT id,name,hidden,avatar_hash,owner_hash=? AS can_manage FROM rank_players WHERE account_hash=?`)
+    db.prepare(`SELECT id,name,hidden,avatar_hash,${rankBadge} AS badge,owner_hash=? AS can_manage
+        FROM rank_players p WHERE account_hash=?`)
       .bind(owner, account),
     db.prepare(`INSERT INTO rank_sessions(player,terminal_hash,token_hash,expires_at,can_manage)
         SELECT id,?,?,?,owner_hash=? FROM rank_players WHERE account_hash=?
@@ -395,6 +398,7 @@ async function entries(
     db
       .prepare(
         `SELECT p.id,CASE WHEN p.mask_name THEN '匿名玩家' ELSE p.name END AS name,p.hidden,
+            ${rankBadge} AS badge,
             CASE WHEN p.mask_avatar=0 THEN p.avatar_hash END AS avatar_hash,b.value,b.achieved_at AS achievedAt,b.device_model AS deviceModel FROM ${table} b
       JOIN rank_players p ON p.id=b.player WHERE ${scope} ORDER BY b.value DESC,b.seq LIMIT ? OFFSET ?`,
       )
@@ -454,18 +458,23 @@ export async function rankRequest(
     if (!found) throw new HttpError(403, "INVALID_BACKUP", "管理凭据不匹配。");
     return new Response(null, { status: 204, headers });
   }
-  if (path === "/players/me") {
+  if (path === "/players/me" || path === "/players/me/badge") {
     const player = await authenticate(db, request);
     requireManager(player);
-    if (method === "GET") return json({ ...publicPlayer(player, url.origin), hidden: !!player.hidden });
-    if (method === "DELETE") {
+    if (path === "/players/me/badge") {
+      if (method === "PUT") {
+        if (typeof body.orderNo !== "string" || !/^\d{16,32}$/.test(body.orderNo)) bad();
+        await equipBadge(db, player.id, body.orderNo);
+      } else if (method === "DELETE") {
+        await db.prepare("DELETE FROM rank_memberships WHERE player=?").bind(player.id).run();
+      } else bad();
+    } else if (method === "DELETE") {
       await db
         .prepare("DELETE FROM rank_players WHERE id=?")
         .bind(player.id)
         .run();
       return new Response(null, { status: 204, headers });
-    }
-    if (method === "PATCH") {
+    } else if (method === "PATCH") {
       if (typeof body.hidden !== "boolean") bad();
       const hidden = Number(body.hidden);
       await db.batch([
@@ -483,8 +492,11 @@ export async function rankRequest(
           )
           .bind(hidden, player.id, hidden),
       ]);
-      return json({ ...publicPlayer({ ...player, hidden }, url.origin), hidden: body.hidden });
-    }
+      player.hidden = hidden;
+    } else if (method !== "GET") bad();
+    player.badge = await db.prepare(`SELECT ${rankBadge} AS badge FROM rank_players p WHERE p.id=?`)
+      .bind(player.id).first<MemberBadge>("badge");
+    return json({ ...publicPlayer(player, url.origin), hidden: !!player.hidden });
   }
   const match = /^\/games\/([^/]+)(.*)$/.exec(path);
   if (match) {

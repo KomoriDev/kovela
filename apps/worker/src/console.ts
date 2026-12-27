@@ -1,5 +1,6 @@
 import { HttpError } from "./http";
 import { buckets } from "./kovela-rank";
+import { rankBadge } from "./sponsors";
 import type { ProductConfig } from "@kovela/protocol";
 
 type Input = Record<string, unknown>;
@@ -397,7 +398,9 @@ export async function consoleData(
         b.period === "day" ? "day" : b.period === "week" ? "week" : "all";
       const table = b.model === true ? "rank_model_bests" : "rank_bests";
       return list(
-        `SELECT b.seq,b.player,b.device_model,b.value,b.suppressed,b.hidden,b.achieved_at,b.game,b.board,p.name,p.mask_name,p.mask_avatar,p.banned_until,p.avatar_hash,g.name game_name,json_extract(j.value,'$.max') ceiling,json_extract(j.value,'$.min') floor FROM ${table} b JOIN rank_players p ON p.id=b.player LEFT JOIN rank_games g ON g.id=b.game LEFT JOIN json_each(g.boards) j ON json_extract(j.value,'$.id')=b.board WHERE b.period=?1 AND b.bucket=?2 AND instr(lower(p.name||b.player||b.game||b.board||coalesce(g.name,'')||b.device_model),lower(?3)) AND (?4='' OR (?4='hidden' AND b.suppressed=1) OR (?4='ban' AND banned_until>unixepoch()) OR (?4='risk' AND (b.value>=ceiling OR b.value<floor))) ORDER BY b.value DESC,b.seq`,
+        `SELECT b.seq,b.player,b.device_model,b.value,b.suppressed,b.hidden,b.achieved_at,b.game,b.board,p.name,p.mask_name,p.mask_avatar,p.banned_until,p.avatar_hash,
+         CASE WHEN b.hidden=0 AND b.suppressed=0 THEN ${rankBadge} END AS badge,
+         g.name game_name,json_extract(j.value,'$.max') ceiling,json_extract(j.value,'$.min') floor FROM ${table} b JOIN rank_players p ON p.id=b.player LEFT JOIN rank_games g ON g.id=b.game LEFT JOIN json_each(g.boards) j ON json_extract(j.value,'$.id')=b.board WHERE b.period=?1 AND b.bucket=?2 AND instr(lower(p.name||b.player||b.game||b.board||coalesce(g.name,'')||b.device_model),lower(?3)) AND (?4='' OR (?4='hidden' AND b.suppressed=1) OR (?4='ban' AND banned_until>unixepoch()) OR (?4='risk' AND (b.value>=ceiling OR b.value<floor))) ORDER BY b.value DESC,b.seq`,
         period,
         buckets(Date.now())[period],
         query,

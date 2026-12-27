@@ -1,6 +1,6 @@
 //! Only the account-scoped management key is portable. Never export the seed,
 //! session token, account id, or the installation identifier.
-use super::{Backend, Tone, backend, confirm, dialog, notify, session, store, with};
+use super::{Backend, SessionMode, Tone, backend, confirm, dialog, notify, session, store, with};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -46,7 +46,7 @@ async fn save(backup: Backup) -> Result<(), String> {
 async fn run(export: bool) -> Result<(), String> {
     let service = backend();
     let Backend::Remote(base) = &service else { return Err("本地模式无需备份管理凭据".into()) };
-    let active = session(None, false).await.map_err(|e| e.message)?;
+    let active = session(None, SessionMode::Reuse).await.map_err(|e| e.message)?;
     let profile = with(|s| s.profile.clone()).ok_or("请先登录 AstroBox")?;
     if active.server != *base || active.account != store::account_key(&profile.source, &profile.id) {
         return Err("账号或服务已切换，请重试".into());
@@ -71,7 +71,7 @@ async fn run(export: bool) -> Result<(), String> {
     } else {
         if !store::save_restored_key(&scope, &key) { return Err("无法保存管理凭据".into()); }
         with(|s| s.settings.session = None);
-        let restored = session(None, true).await.map_err(|e| e.message)?;
+        let restored = session(None, SessionMode::Renew).await.map_err(|e| e.message)?;
         if !restored.can_manage || restored.player.id != active.player.id { return Err("未能恢复管理权限".into()); }
         notify("已恢复本账号的排行榜管理权限", Tone::Success);
         super::schedule(super::TIMER_BOARD, 1);

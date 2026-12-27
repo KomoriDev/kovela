@@ -1,4 +1,5 @@
 import { avatarPath, deviceScope, initial, periods, sourceModel, type Poster } from "./rank";
+import { memberBadge } from "./memberBadge";
 
 // Use the proxy even for production avatar URLs. Only raster images fetched from
 // this origin can enter the canvas, and a failed image never blocks a scorecard.
@@ -43,10 +44,22 @@ export async function renderPoster({
   date,
   personal,
 }: Poster) {
-  const [logo, mark, avatars] = await Promise.all([
+  const badgeImages = new Map<string, Promise<HTMLImageElement | undefined>>();
+  const badgeLoads = entries.map(({ player }) => {
+    const path = memberBadge(player.badge)?.image;
+    if (!path) return;
+    let image = badgeImages.get(path);
+    if (!image) {
+      image = loadImage(path);
+      badgeImages.set(path, image);
+    }
+    return image;
+  });
+  const [logo, mark, avatars, badges] = await Promise.all([
     loadImage(game.logo),
     loadImage("/brand/kovela-mark.png"),
     Promise.all(entries.map(({ player }) => loadImage(avatarPath(player)))),
+    Promise.all(badgeLoads),
     document.fonts.load('48px "Anton"').catch(() => []),
   ]);
   const canvas = document.createElement("canvas");
@@ -109,6 +122,14 @@ export async function renderPoster({
         "center",
       );
     ctx.restore();
+    const badge = badges[index];
+    if (badge) {
+      const size = d * 0.44;
+      const left = x + d * 0.62;
+      const top = y + d * 0.61;
+      box(left, top, size, size, size / 2, "#203b46");
+      ctx.drawImage(badge, left, top, size, size);
+    }
   }
 
   const brand = ctx.createLinearGradient(40, 0, 680, 0);

@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import sharp from "sharp";
 import { angryBirdsPage } from "./rank-angrybirds.mjs";
 
 const games = {
@@ -35,6 +36,14 @@ async function generate(path, content) {
   await writeFile(path, content);
 }
 
+// Package the six tiny badge images once per game, never over the watch link.
+const badges = await Promise.all([1, 2, 3, 6, 12, 24].map(async months => {
+  const name = months === 1 ? "01-new" : `${String(months).padStart(2, "0")}-months`;
+  const source = fileURLToPath(new URL(`../assets/emotion-badges/${name}.png`, import.meta.url));
+  const png = await sharp(source).resize(32, 32).png({ palette: true }).toBuffer();
+  return { months, png };
+}));
+
 for (const [name, board] of Object.entries(games)) {
   const src = join(root, name, "src");
   const manifest = JSON.parse(await readFile(join(src, "manifest.json"), "utf8"));
@@ -42,6 +51,14 @@ for (const [name, board] of Object.entries(games)) {
     throw new Error("Unexpected package or missing rank route: " + name);
   }
   await generate(join(src, "rank.js"), service(manifest.package, board));
+  const directory = join(src, "common/kovela-badges");
+  if (!check) await mkdir(directory, { recursive: true });
+  for (const { months, png } of badges) {
+    const path = join(directory, `${months}.png`);
+    if (check) {
+      if (!(await readFile(path)).equals(png)) throw new Error("Outdated badge: " + path);
+    } else await writeFile(path, png);
+  }
   // 台球的排行榜与游戏菜单共用布局，由游戏维护页面，只生成服务。
   if (name !== "billiard") {
     const script = pageScript(board);
@@ -171,6 +188,7 @@ function page(board, script) {
     <text class="caption">{{ mine }}</text>
     <div class="row" for="{{rows}}">
       <text class="position">{{ $item.rank }}</text>
+      <image class="member-badge" if="{{$item.badge}}" src="{{'/common/kovela-badges/' + $item.badge + '.png'}}"></image>
       <text class="name" style="color:{{$item.me ? '${board.accent}' : '#ffffff'}};">{{ $item.name }}</text>
       <text class="value">{{ $item.score }}</text>
     </div>
@@ -324,6 +342,7 @@ function styles(board) {
 .heading { height: 34px; margin-top: 10px; font-size: 17px; color: #ffffff; }
 .row { width: 90%; height: 36px; align-items: center; border-bottom-width: 1px; border-color: #21262d; }
 .position { width: 24px; font-size: 14px; color: ${board.accent}; }
+.member-badge { width: 17px; height: 17px; margin-right: 3px; flex-shrink: 0; }
 .name { flex: 1; font-size: 14px; lines: 1; text-overflow: ellipsis; }
 .value { font-size: 14px; color: #ffffff; }`;
 }

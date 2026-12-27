@@ -316,6 +316,21 @@ test("同型号榜不复用全榜或其他型号的缓存，旧插件回包不�
   assert.equal((await rank.cachedLeaderboard("classic", "all", "Band 10")).total, 7);
 });
 
+test("只更换徽章也刷新本人资料，旧插件不带徽章时清除缓存", async () => {
+  let badge = 2;
+  const { rank } = setup(message => [{
+    ar: 1, id: message.id, type: "welcome", ready: true, player: { name: "玩家", badge },
+  }]);
+  const changes = [];
+  rank.on("player", player => changes.push(player.badge));
+  await rank.hello();
+  badge = 12;
+  await rank.hello();
+  badge = undefined;
+  await rank.hello();
+  assert.deepEqual(changes, [2, 12, undefined]);
+});
+
 test("排行榜与头像分片", { timeout: 5000 }, async () => {
   // 一个最小的合法 PNG 头部 + 填充。
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
@@ -331,8 +346,8 @@ test("排行榜与头像分片", { timeout: 5000 }, async () => {
         board: "classic",
         total: 2,
         entries: [
-          { r: 1, n: "西瓜大王", s: 98120, a: "03bd77e0" },
-          { r: 2, n: "Komorebi", s: 87400, a: "", me: 1 },
+          { r: 1, n: "西瓜大王", s: 98120, a: "03bd77e0", b: 6 },
+          { r: 2, n: "Komorebi", s: 87400, a: "", me: 1, b: 13 },
         ],
         me: { r: 2, s: 87400 },
         avatars: 1,
@@ -352,6 +367,7 @@ test("排行榜与头像分片", { timeout: 5000 }, async () => {
   assert.equal(board.entries.length, 2);
   assert.equal(board.entries[0].avatar, "");
   assert.equal(board.entries[1].me, true);
+  assert.deepEqual(board.entries.map(row => row.badge), [6, undefined]);
   assert.deepEqual(board.me, { rank: 2, score: 87400 });
   assert.equal(connection.sent[0].limit, 5);
   assert.deepEqual(connection.sent[0].have, []);
@@ -362,6 +378,7 @@ test("排行榜与头像分片", { timeout: 5000 }, async () => {
 
   const cached = await rank.cachedLeaderboard("classic");
   assert.equal(cached.entries[0].avatar, "internal://files/kovela-rank/avatars/03bd77e0.png");
+  assert.equal(cached.entries[0].badge, 6);
   await rank.leaderboard("classic");
   assert.deepEqual(connection.sent[1].have, ["03bd77e0"]);
 });

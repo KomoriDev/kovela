@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::Cell;
 use sha2::{Digest, Sha256};
 
+// 订单核验限生产环境，不能随开发版的 KOVELA_ORIGIN 或用户填写的地址改变。
+pub const OFFICIAL_SERVER: &str = "https://kovela.komoridevs.icu/api/kovela-rank/v1";
 fn default_server() -> String { format!("{}/api/kovela-rank/v1", crate::server_origin().trim_end_matches('/')) }
 pub const SETTINGS_FILE: &str = "kovela-rank-settings.json";
 pub const LOCAL_DB_FILE: &str = "kovela-rank-local.json";
@@ -179,7 +181,6 @@ pub fn owner_key(server: &str, source: &str, id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const DEFAULT_SERVER: &str = "https://kovela.komoridevs.icu/api/kovela-rank/v1";
 
     #[test]
     fn old_settings_files_get_defaults() {
@@ -203,20 +204,20 @@ mod tests {
     #[test]
     fn terminal_hint_is_scoped_and_account_keys_do_not_collide() {
         let host = Some("ab-install-test");
-        let terminal = terminal_id(host, DEFAULT_SERVER, "host", "1").unwrap();
+        let terminal = terminal_id(host, OFFICIAL_SERVER, "host", "1").unwrap();
         assert_eq!(terminal.len(), 64);
-        assert_eq!(Some(&terminal), terminal_id(host, DEFAULT_SERVER, "host", "1").as_ref());
-        assert_ne!(Some(&terminal), terminal_id(host, DEFAULT_SERVER, "host", "2").as_ref());
+        assert_eq!(Some(&terminal), terminal_id(host, OFFICIAL_SERVER, "host", "1").as_ref());
+        assert_ne!(Some(&terminal), terminal_id(host, OFFICIAL_SERVER, "host", "2").as_ref());
         assert_ne!(Some(&terminal), terminal_id(host, "https://other", "host", "1").as_ref());
         assert_ne!(account_key("a:b", "c"), account_key("a", "b:c"));
     }
 
     #[test]
     fn credentials_are_scoped_to_install_server_and_account() {
-        let k = derive_key(&[1;32], DEFAULT_SERVER, "host", "123");
+        let k = derive_key(&[1;32], OFFICIAL_SERVER, "host", "123");
         assert_eq!(k.len(),64);
-        assert_ne!(k,derive_key(&[2;32], DEFAULT_SERVER, "host", "123"));
+        assert_ne!(k,derive_key(&[2;32], OFFICIAL_SERVER, "host", "123"));
         assert_ne!(k,derive_key(&[1;32], "https://other", "host", "123"));
-        assert_ne!(k,derive_key(&[1;32], DEFAULT_SERVER, "host", "124"));
+        assert_ne!(k,derive_key(&[1;32], OFFICIAL_SERVER, "host", "124"));
     }
 }

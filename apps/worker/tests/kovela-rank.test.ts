@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
@@ -25,7 +25,8 @@ async function ranking(t: TestContext, beforeModels?: (db: D1Database) => Promis
   t.after(() => platform.dispose());
   const env = platform.env;
   const db = env.DB;
-  for (const name of ["0001_initial.sql", "0008_kovela_rank.sql", "0009_rank_avatars.sql", "0010_rank_device_models.sql", "0011_remove_pre_model_test_scores.sql", "0012_rank_accounts.sql", "0013_rank_games.sql", "0014_rank_dev_product.sql", "0015_console.sql", "0019_angrybirds_space_stars.sql"]) {
+  const migrations = await readdir(new URL("../migrations/", import.meta.url));
+  for (const name of migrations.filter(name => name.endsWith(".sql")).sort()) {
     if (name === "0010_rank_device_models.sql") await beforeModels?.(db);
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url),
@@ -325,6 +326,64 @@ const melon = "/games/com.komoridev.watermelon";
 const melonList = melon + "/boards/classic/entries";
 const record = (id: string, value: number, deviceModel?: unknown) => ({
   clientId: id.padEnd(16, "_"), board: "classic", value, achievedAt: Date.now(), deviceModel,
+});
+
+test("membership badges need both a management session and a paid membership, not a matching nickname", async t => {
+  const { db, call, worker, env } = await ranking(t);
+  const login = (id: string, key: string) => call("/sessions", "POST", {
+    profile: { source: "host", id, name: "同名玩家", badge: 24 }, ownerKey: key.repeat(64),
+  }, undefined, 201);
+  const owner = await login("first", "a");
+  const sync = await login("first", "b");
+  const other = await login("other", "c");
+  const orderNo = "20261227000000001", renewal = "20261227000000002", app = "20261227000000003";
+  const buyer = "7".repeat(32);
+  const order = db.prepare(`INSERT INTO afdian_orders
+    (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type,member_months)
+    VALUES (?,?,'plan',2,500,'同名玩家','','',0,'[]','[]',unixepoch(),?,?)`);
+  await db.batch([order.bind(orderNo, buyer, 0, 2), order.bind(app, buyer, 1, 24)]);
+  const path = "/players/me/badge";
+  assert.equal(owner.player.badge, undefined);
+  await call(path, "PUT", { orderNo }, sync.token, 403);
+  await call(path, "PUT", { orderNo: app }, owner.token, 409);
+  const equipped = await call(path, "PUT", { orderNo }, owner.token);
+  assert.deepEqual(equipped, { ...owner.player, hidden: false, badge: 2 });
+  assert.deepEqual(await call(path, "PUT", { orderNo }, owner.token), equipped);
+  await call(path, "PUT", { orderNo }, other.token, 409);
+  await call(path, "DELETE", undefined, sync.token, 403);
+  await call(melon + "/scores:batch", "POST", { scores: [record("a", 60, "Band 10")] }, owner.token);
+  await call(melon + "/scores:batch", "POST", { scores: [record("b", 50, "Band 10")] }, other.token);
+  await order.bind(renewal, buyer, 0, 4).run();
+  const page = await call(melonList);
+  assert.deepEqual(page.entries.map(e => e.player), [{ ...owner.player, badge: 6 }, other.player]);
+  assert.equal((await call(melonList + "?deviceModel=Band+10&period=day")).entries[0].player.badge, 6);
+  assert.equal((await call("/players/me", "GET", undefined, owner.token)).badge, 6);
+  assert.equal((await login("first", "d")).player.badge, 6);
+  env.PUBLIC_ORIGIN = "https://kovela.example";
+  env.ADMIN_KEY = "e".repeat(64);
+  async function admin(action: string, body = {}) {
+    const response = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/api/admin/${action}`, {
+      method: "POST", headers: { Authorization: `Bearer ${env.ADMIN_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }), env);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  assert.equal((await admin("buyers")).items[0].badge, 6);
+  assert.equal((await admin("buyer", { buyerId: buyer })).profile.badge, 6);
+  assert.equal((await admin("scores")).items[0].badge, 6);
+  await db.prepare("UPDATE afdian_orders SET payment_status=3 WHERE order_no=?").bind(renewal).run();
+  assert.equal((await call(melonList)).entries[0].player.badge, 2);
+  await db.prepare("UPDATE rank_players SET mask_avatar=1 WHERE id=?").bind(owner.player.id).run();
+  assert.equal((await call(melonList)).entries[0].player.badge, undefined);
+  await db.prepare("UPDATE rank_players SET mask_avatar=0 WHERE id=?").bind(owner.player.id).run();
+  assert.equal((await call("/players/me", "PATCH", {hidden:true}, owner.token)).badge, undefined);
+  assert.equal((await call(melonList)).total, 1);
+  await call(path, "DELETE", undefined, owner.token);
+  assert.equal((await call("/players/me", "PATCH", {hidden:false}, owner.token)).badge, undefined);
+  await call(path, "PUT", { orderNo }, other.token);
+  await call("/players/me", "DELETE", undefined, other.token, 204);
+  assert.equal(await db.prepare("SELECT count(*) n FROM rank_memberships").first("n"), 0);
 });
 
 test("one account across terminals: shared ranks, independent sessions, separate management", async (t) => {

@@ -1,6 +1,6 @@
 //! 插件页面。宿主把插件页固定在深色容器里渲染，这里只做深色配色。
 
-use super::{State, Tone, format, game_name, ui};
+use super::{State, Tone, badge, format, game_name, ui};
 use crate::{icons, theme};
 
 mod color {
@@ -54,7 +54,7 @@ fn button(label: &str, event: &str, primary: bool) -> ui::Element {
     }
 }
 
-fn avatar(s: &State, image: Option<&super::api::Avatar>, name: &str, size: u32) -> ui::Element {
+fn avatar(s: &State, image: Option<&super::api::Avatar>, badge: Option<u8>, name: &str, size: u32) -> ui::Element {
     let source = image.and_then(|a| {
         if s.settings.is_local() && a.url.starts_with("https://") {
             Some(a.url.as_str())
@@ -62,7 +62,7 @@ fn avatar(s: &State, image: Option<&super::api::Avatar>, name: &str, size: u32) 
             s.portraits.get(&a.hash)
         }
     });
-    match source {
+    let portrait = match source {
         Some(url) => el(ui::ElementType::Image, Some(url))
             .prop("alt", name)
             .width(size)
@@ -82,7 +82,13 @@ fn avatar(s: &State, image: Option<&super::api::Avatar>, name: &str, size: u32) 
                 .flex_shrink(0.0)
                 .child(text(&initial, size / 2, color::MUTED))
         }
-    }
+    };
+    let Some(badge) = badge.and_then(badge::lookup) else { return portrait };
+    let edge = size / 2 + 2;
+    div().relative().width(size).height(size).flex_shrink(0.0)
+        .child(portrait)
+        .child(el(ui::ElementType::Image, Some(&badge.source)).prop("alt", badge.label)
+            .absolute().right(0).bottom(0).transform("translate(2px, 2px)").width(edge).height(edge))
 }
 
 fn header(s: &State) -> ui::Element {
@@ -95,11 +101,11 @@ fn header(s: &State) -> ui::Element {
 
 fn profile_row(s: &State) -> ui::Element {
     let name = s.profile.as_ref().map(|v| v.name.as_str()).unwrap_or("读取账号中…");
-    let image = s.settings.session.as_ref().filter(|_| s.settings.share_avatar && !s.settings.hidden)
-        .and_then(|v| v.player.avatar.as_ref());
+    let public = s.settings.session.as_ref().filter(|v| s.profile.is_some() && !s.settings.hidden && v.server == s.settings.server);
+    let image = public.filter(|_| s.settings.share_avatar).and_then(|v| v.player.avatar.as_ref());
     let status = if s.settings.hidden { "已隐藏" } else if s.settings.is_local() { "本地模式" } else { "已开启" };
     theme::row(10)
-        .child(avatar(s, image, name, 32))
+        .child(avatar(s, image, public.and_then(|v| v.player.badge), name, 32))
         .child(theme::body(name).flex_grow(1.0).min_width(0))
         .child(theme::chip(status))
 }
@@ -242,7 +248,7 @@ fn board_card(s: &State) -> ui::Element {
             .radius(12)
             .bg(if entry.me { color::ME } else { color::SURFACE })
             .child(rank_badge(entry.rank))
-            .child(avatar(s, entry.player.avatar.as_ref(), &entry.player.name, 28))
+            .child(avatar(s, entry.player.avatar.as_ref(), entry.player.badge, &entry.player.name, 28))
             .child(player)
             .child(text(&format::score(&entry.value, &board.board.format, unit), 14, color::ON_SURFACE).flex_shrink(0.0));
         body = body.child(line);
@@ -304,6 +310,20 @@ fn settings_card(s: &State) -> ui::Element {
         privacy = privacy.child(text("尚未开启上传", 13, color::MUTED));
     }
     let mut content = column(16).width_full().child(privacy);
+    if let Some(saved) = badge::manager(s) {
+        let current = saved.player.badge.and_then(badge::lookup);
+        let mut membership = card().child(theme::section("会员徽章"));
+        if let Some(current) = current {
+            membership = membership.child(theme::body(current.label));
+        } else if s.settings.hidden {
+            membership = membership.child(theme::label("排名隐藏期间不展示徽章，仍可解除绑定。"));
+        }
+        membership = membership.child(theme::label("用本人的爱发电会员订单绑定，续费后自动更新。每份会员只能绑定一名玩家。排行榜仅展示徽章，不公开订单号或爱发电账号。"));
+        if current.is_none() && !s.settings.hidden {
+            membership = membership.child(button("用会员订单绑定", "badge-link", true));
+        }
+        content = content.child(membership.child(button("解除会员绑定", "badge-remove", false)));
+    }
     if let Some(activity) = activity_card(s) { content = content.child(activity); }
     content.child(card()
         .child(theme::section("开发者设置"))

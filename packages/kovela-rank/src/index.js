@@ -22,6 +22,11 @@ const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
 const BOARD = /^[a-z0-9_-]{1,32}$/;
 const REQUEST_ID = /^[A-Za-z0-9_-]{8,40}$/;
 const PERIODS = ["all", "week", "day"];
+const BADGES = [1, 2, 3, 6, 12, 24];
+
+function badge(value) {
+  return BADGES.indexOf(value) < 0 ? undefined : value;
+}
 
 const MAX_MESSAGE_BYTES = 6 * 1024;
 const MAX_INCOMING_CHARS = 8 * 1024;
@@ -316,8 +321,12 @@ export function createKovelaRank(options) {
 
   function rememberPlayer(value) {
     if (!isPlainObject(value) || typeof value.name !== "string") return;
-    const next = { name: value.name.slice(0, 16), avatar: typeof value.avatar === "string" ? value.avatar : "" };
-    if (player && player.name === next.name && player.avatar === next.avatar) return;
+    const next = {
+      name: value.name.slice(0, 16),
+      avatar: typeof value.avatar === "string" ? value.avatar : "",
+      badge: badge(value.badge),
+    };
+    if (player && player.name === next.name && player.avatar === next.avatar && player.badge === next.badge) return;
     player = next;
     store.set(KEY + "player", next);
     emit("player", currentPlayer());
@@ -328,6 +337,7 @@ export function createKovelaRank(options) {
     return {
       name: player.name,
       avatarHash: player.avatar,
+      badge: player.badge,
       avatar: avatars ? avatars.uri(player.avatar) : "",
     };
   }
@@ -543,6 +553,7 @@ export function createKovelaRank(options) {
           name: typeof entry.n === "string" ? entry.n.slice(0, 16) : "",
           score: entry.s,
           avatarHash: typeof entry.a === "string" ? entry.a : "",
+          badge: badge(entry.b),
           me: entry.me === 1 || entry.me === true,
         };
       });

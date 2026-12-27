@@ -5,6 +5,7 @@ import type { Env } from "./index";
 import { number, text } from "./console";
 import { HttpError } from "./http";
 import { revenue } from "./revenue";
+import { buyerBadge } from "./sponsors";
 
 type Input = Record<string, unknown>;
 const customers = `WITH totals AS (
@@ -14,7 +15,8 @@ const customers = `WITH totals AS (
 ), identities AS (SELECT buyer_id FROM totals UNION SELECT buyer_id FROM afdian_sponsors),
  licenses AS (SELECT p.buyer_id,count(DISTINCT product_id) apps,count(DISTINCT device_id) devices,
  count(*) FILTER(WHERE e.state='ready') unissued FROM sales_orders p JOIN sale_products e USING(order_no) WHERE p.payment_status=2 GROUP BY p.buyer_id)
- SELECT i.buyer_id,coalesce(nullif(s.name,''),t.order_name,'') name,s.avatar,s.current_plan,s.first_pay,s.last_pay,s.nominal_cents,s.plans,s.synced_at,
+ SELECT i.buyer_id,coalesce(nullif(s.name,''),t.order_name,'') name,s.avatar,${buyerBadge} AS badge,
+ s.current_plan,s.first_pay,s.last_pay,s.nominal_cents,s.plans,s.synced_at,
  t.first_order,t.last_order,coalesce(t.orders,0) orders,coalesce(t.known,0) known,t.cents,coalesce(t.paid,0) paid,
  coalesce(l.apps,0) apps,coalesce(l.devices,0) devices,coalesce(l.unissued,0) unissued,coalesce(n.note,'') note
  FROM identities i LEFT JOIN totals t USING(buyer_id) LEFT JOIN afdian_sponsors s USING(buyer_id) LEFT JOIN licenses l USING(buyer_id) LEFT JOIN buyer_notes n USING(buyer_id)`;

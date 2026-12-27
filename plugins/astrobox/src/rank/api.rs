@@ -78,6 +78,16 @@ pub struct Player {
     pub name: String,
     #[serde(default)]
     pub avatar: Option<Avatar>,
+    // 会员等级随续费、隐藏和解绑变化，不写入长期保存的会话。
+    #[serde(default, skip_serializing, deserialize_with = "super::badge::deserialize")]
+    pub badge: Option<u8>,
+}
+
+#[derive(Deserialize)]
+pub struct CurrentPlayer {
+    #[serde(flatten)]
+    pub player: Player,
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -294,6 +304,18 @@ async fn empty_call(verb: Verb, base: &str, path: &str, token: Option<&str>, bod
     if (200..300).contains(&status) { Ok(()) } else { Err(parse_error(status, &bytes)) }
 }
 
+pub(super) async fn current_player(token: &str) -> Result<CurrentPlayer, ApiError> {
+    json_call(Verb::Get, super::store::OFFICIAL_SERVER, "/players/me", Some(token), None).await
+}
+
+pub(super) async fn update_badge(token: &str, order: Option<String>) -> Result<CurrentPlayer, ApiError> {
+    let (verb, body) = match order {
+        Some(order) => (Verb::Put, Some(json!({ "orderNo": order }))),
+        None => (Verb::Delete, None),
+    };
+    json_call(verb, super::store::OFFICIAL_SERVER, "/players/me/badge", Some(token), body).await
+}
+
 /// 数据去哪里：远程服务，或插件里的本地排行榜。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Backend {
@@ -461,11 +483,19 @@ impl Backend {
         }
     }
 
-    pub async fn set_hidden(&self, token: &str, hidden: bool) -> Result<(), ApiError> {
+    pub async fn set_hidden(&self, saved: &super::store::SavedSession, hidden: bool) -> Result<CurrentPlayer, ApiError> {
         match self {
-            Backend::Remote(base) => empty_call(Verb::Patch, base, "/players/me", Some(token), Some(json!({ "hidden": hidden }))).await,
-            Backend::Local(dev) => local::with(dev, true, |db| db.set_hidden(token, hidden)),
+            Backend::Remote(base) => {
+                let body = Some(json!({ "hidden": hidden }));
+                if base == super::store::OFFICIAL_SERVER {
+                    return json_call(Verb::Patch, base, "/players/me", Some(&saved.token), body).await;
+                }
+                empty_call(Verb::Patch, base, "/players/me", Some(&saved.token), body).await?;
+            }
+            Backend::Local(dev) => local::with(dev, true, |db| db.set_hidden(&saved.token, hidden))?,
         }
+        // 本地模式及自定义服务不要求 PATCH 返回玩家资料。
+        Ok(CurrentPlayer { player: saved.player.clone(), hidden })
     }
 
     pub async fn verify_key(&self, token: &str, profile: &Profile, key: &str) -> Result<(), ApiError> {

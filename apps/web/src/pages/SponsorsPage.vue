@@ -1,22 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
-import { Crown, Heart, UserRound, Watch } from "lucide-vue-next";
-import type { MemberBadge, SponsorGroup } from "@kovela/protocol";
-import original from "../../../../assets/emotion-badges/01-new.png";
-import heartbeat from "../../../../assets/emotion-badges/02-months.png";
-import energy from "../../../../assets/emotion-badges/03-months.png";
-import sparkle from "../../../../assets/emotion-badges/06-months.png";
-import sunshine from "../../../../assets/emotion-badges/12-months.png";
-import cosmos from "../../../../assets/emotion-badges/24-months.png";
-
-const badges = {
-  1: { label: "新会员 · 原味球", image: original },
-  2: { label: "会员 2 个月 · 心动球", image: heartbeat },
-  3: { label: "会员 3 个月 · 能量球", image: energy },
-  6: { label: "会员 6 个月 · 闪耀球", image: sparkle },
-  12: { label: "会员 1 年 · 太阳球", image: sunshine },
-  24: { label: "会员 2 年 · 宇宙球", image: cosmos },
-} satisfies Record<MemberBadge, { label: string; image: string }>;
+import { Crown, Heart, Watch } from "lucide-vue-next";
+import type { SponsorGroup } from "@kovela/protocol";
+import MemberAvatar from "../components/MemberAvatar.vue";
 const tiers = [
   { key: "members", title: "会员赞助者", caption: "Members", icon: Crown },
   { key: "buyers", title: "表盘与快应用支持者", caption: "Watch faces & apps", icon: Watch },
@@ -65,13 +51,7 @@ onMounted(load);
           </div>
           <ul v-if="sponsors[key].items.length">
             <li v-for="(person, index) in sponsors[key].items.slice(0, visible[key])" :key="index">
-              <span class="avatar">
-                <img v-if="person.avatar" class="portrait" :src="person.avatar" loading="lazy" decoding="async"
-                  alt="" referrerpolicy="no-referrer" @error="person.avatar = null" />
-                <UserRound v-else aria-hidden="true" />
-                <img v-if="person.badge" class="member-badge" :src="badges[person.badge].image"
-                  :alt="badges[person.badge].label" :title="badges[person.badge].label" width="28" height="28" />
-              </span>
+              <MemberAvatar class="avatar" :src="person.avatar" :badge="person.badge" />
               <bdi>{{ person.name }}</bdi>
             </li>
           </ul>
@@ -178,32 +158,17 @@ li {
   font-size: 17px;
 }
 .avatar {
-  display: grid;
-  place-items: center;
-  flex: none;
   width: 40px;
   height: 40px;
-  position: relative;
-  border-radius: 50%;
-  background: #def0f1;
+  --avatar-background: #def0f1;
   color: #287684;
 }
 .members .avatar {
   width: 64px;
   height: 64px;
-  background: #253c49;
+  --avatar-background: #253c49;
   color: #d0e2e4;
 }
-.portrait { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
-.member-badge {
-  position: absolute;
-  right: -4px;
-  bottom: -3px;
-  border-radius: 50%;
-  background: #203b46;
-  box-shadow: 0 1px 4px #0004;
-}
-.avatar svg { width: 52%; height: 52%; }
 .note { margin: 22px 0 0; color: var(--fg-2); font-size: 14px; line-height: 1.8; }
 .members .note { color: #d0e2e4; }
 button {

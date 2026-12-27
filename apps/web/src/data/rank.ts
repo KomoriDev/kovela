@@ -1,3 +1,4 @@
+import type { MemberBadge } from "@kovela/protocol";
 import { games, type Game } from "./games";
 
 const api = "/api/kovela-rank/v1";
@@ -22,6 +23,7 @@ export interface Entry {
     id: string;
     name: string;
     avatar?: { url: string; hash: string } | null;
+    badge?: MemberBadge;
   };
   value: number;
   achievedAt: number;

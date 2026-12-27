@@ -2,10 +2,13 @@
 import { onMounted, ref, reactive } from "vue";
 import { useAdmin, money, mask, stamp, stateNames } from "../admin";
 import Pager from "./ConsolePager.vue";
+import type { MemberBadge } from "@kovela/protocol";
+import MemberAvatar from "./MemberAvatar.vue";
 interface Buyer {
   buyer_id: string;
   name: string;
   avatar: string;
+  badge?: MemberBadge;
   orders: number;
   known: number;
   paid: number;
@@ -195,15 +198,7 @@ onMounted(() => list());
               <tr v-for="p in result.items" :key="p.buyer_id">
                 <td>
                   <div class="row">
-                    <img
-                      v-if="p.avatar"
-                      :src="p.avatar"
-                      referrerpolicy="no-referrer"
-                      loading="lazy"
-                      width="34"
-                      height="34"
-                      alt=""
-                    />
+                    <MemberAvatar :src="p.avatar" :badge="p.badge" :size="34" />
                     <div>
                       {{ p.name || "昵称未同步" }}<br /><small class="mono">{{
                         mask(p.buyer_id)
@@ -249,14 +244,7 @@ onMounted(() => list());
       </div>
       <section class="card">
         <div class="row">
-          <img
-            v-if="detail.profile.avatar"
-            :src="detail.profile.avatar"
-            width="50"
-            height="50"
-            referrerpolicy="no-referrer"
-            alt=""
-          />
+          <MemberAvatar :src="detail.profile.avatar" :badge="detail.profile.badge" :size="50" />
           <h2>{{ detail.profile.name || "未同步昵称" }}</h2>
           <code>{{ detail.profile.buyer_id }}</code>
         </div>
@@ -426,11 +414,6 @@ onMounted(() => list());
   </div>
 </template>
 <style scoped>
-img {
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--field);
-}
 .metrics strong {
   font-size: 22px;
 }

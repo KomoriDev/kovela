@@ -33,7 +33,7 @@ async function open(game, data, { offline, score, preload = true, boardFailure, 
       if (data.type === "board") {
         if (holdBoard) return;
         const board = boardFailure ? { type: "error", code: "SERVER_UNREACHABLE", message: "读取失败" }
-          : { type: "board-result", deviceModel: data.deviceModel, total: data.deviceModel ? 1 : 20, entries: remoteBest ? [{r: 1, n: "星野", s: remoteBest, me: 1}] : [], me: remoteBest ? {r: 1, s: remoteBest} : null };
+          : { type: "board-result", deviceModel: data.deviceModel, total: data.deviceModel ? 1 : 20, entries: remoteBest ? [{r: 1, n: "星野", s: remoteBest, me: 1, b: 12}] : [], me: remoteBest ? {r: 1, s: remoteBest} : null };
         connection.onmessage({ data: { ar: 1, id: data.id, ...board } });
         return;
       }
@@ -167,6 +167,7 @@ for (const [game, board, score] of [["billiard", "snooker", 147], ["angrybirds",
     assert.doesNotMatch(JSON.stringify(retry.sent), /NOT_FOR_UPLOAD|TestBrand/);
     assert.match(retry.page.heading, /同型号/);
     assert.equal(retry.page.rows[0].name, "星野");
+    assert.equal(retry.page.rows[0].badge, 12);
     assert.match(retry.page.mine, /第 1 名/);
     assert.equal(retry.page.pending, 0);
     assert.match(retry.page.status, /云端已有/);

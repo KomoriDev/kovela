@@ -250,11 +250,14 @@ pub fn short_name(name: &str) -> String {
 pub struct PlayerInfo {
     pub name: String,
     pub avatar: String,
+    pub badge: Option<u8>,
 }
 
 impl PlayerInfo {
     fn to_json(&self) -> Value {
-        json!({ "name": short_name(&self.name), "avatar": self.avatar })
+        let mut info = json!({ "name": short_name(&self.name), "avatar": self.avatar });
+        if let Some(badge) = self.badge { info["badge"] = json!(badge); }
+        info
     }
 }
 
@@ -375,6 +378,7 @@ pub struct Row {
     pub name: String,
     pub score: Number,
     pub avatar: String,
+    pub badge: Option<u8>,
     pub me: bool,
 }
 
@@ -400,6 +404,7 @@ pub fn board_result(
             .iter()
             .map(|row| {
                 let mut item = json!({ "r": row.rank, "n": short_name(&row.name), "s": row.score, "a": row.avatar });
+                if let Some(badge) = row.badge { item["b"] = json!(badge); }
                 if row.me {
                     item["me"] = json!(1);
                 }
@@ -521,6 +526,7 @@ mod tests {
                 name: "名字很长很长很长很长很长很长很长很长很长".into(),
                 score: Number::from(rank * 1000),
                 avatar: "03bd77e0".into(),
+                badge: (rank != 1).then_some(24),
                 me: rank == 2,
             })
             .collect();
@@ -528,6 +534,8 @@ mod tests {
         assert!(text.len() <= 4096);
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["entries"][1]["me"], 1);
+        assert_eq!(value["entries"][1]["b"], 24);
+        assert!(value["entries"][0].get("b").is_none());
         assert_eq!(value["deviceModel"], "小米手环 10");
         assert_eq!(value["entries"][0]["n"].as_str().unwrap().chars().count(), 16);
     }
@@ -550,6 +558,17 @@ mod tests {
     }
 
     #[test]
+    fn welcome_badge_is_optional_and_independent_of_avatar() {
+        let mut player = PlayerInfo { name: "A".into(), avatar: String::new(), badge: Some(6) };
+        let welcome_player = |p: &PlayerInfo| {
+            serde_json::from_str::<Value>(&welcome("abcdefgh12", Ok(()), Some(p), None)).unwrap()["player"].take()
+        };
+        assert_eq!(welcome_player(&player), json!({"name":"A","avatar":"","badge":6}));
+        player.badge = None;
+        assert_eq!(welcome_player(&player), json!({"name":"A","avatar":""}));
+    }
+
+    #[test]
     fn sync_result_shape() {
         let text = sync_result(
             "abcdefgh12",
@@ -559,7 +578,7 @@ mod tests {
                 ("c".into(), ScoreStatus::Retry),
             ],
             Some(&ProgressReply::Saved(4)),
-            Some(&PlayerInfo { name: "Komorebi".into(), avatar: "9f2c4e1a".into() }),
+            Some(&PlayerInfo { name: "Komorebi".into(), avatar: "9f2c4e1a".into(), badge: Some(3) }),
         );
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["results"][0]["rank"], 2);
@@ -567,6 +586,7 @@ mod tests {
         assert_eq!(value["results"][2]["status"], "retry");
         assert_eq!(value["progress"], json!({"status":"saved","rev":4}));
         assert_eq!(value["player"]["avatar"], "9f2c4e1a");
+        assert_eq!(value["player"]["badge"], 3);
     }
 
     #[test]

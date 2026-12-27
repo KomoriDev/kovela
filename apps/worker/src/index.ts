@@ -1834,8 +1834,12 @@ export function createWorker(
           const method = request.method;
           if (method !== "GET") {
             const ip = await digest(request.headers.get("CF-Connecting-IP") ?? "local");
-            const session = url.pathname === rankPrefix + "/sessions";
-            await limit(env, (session ? "rank-session:" : "rank-write:") + ip, session ? 12 : 60, 60);
+            if (url.pathname === rankPrefix + "/players/me/badge" && method === "PUT") {
+              await limit(env, "rank-badge:" + ip, 6, 60);
+            } else {
+              const session = url.pathname === rankPrefix + "/sessions";
+              await limit(env, (session ? "rank-session:" : "rank-write:") + ip, session ? 12 : 60, 60);
+            }
           }
           const body = ["POST", "PATCH", "PUT"].includes(method) ? await bodyOf(request) : {};
           return await rankRequest(request, url, env.DB, headers, body);
