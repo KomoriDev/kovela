@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import BandDevice from "../components/BandDevice.vue";
 import HeroVisual from "../components/HeroVisual.vue";
@@ -13,6 +13,16 @@ import { useGsap } from "../motion/useGsap";
 import { revealGate } from "../stores/ui";
 
 const root = ref<HTMLElement>();
+const payerCount = ref<number>();
+
+onMounted(async () => {
+  try {
+    const response = await fetch("/api/sponsors/count");
+    if (response.ok) payerCount.value = (await response.json()).count;
+  } catch {
+    // Leave the count unset rather than reporting zero when the API is offline.
+  }
+});
 
 const marquee = catalog.map((item) => item.word);
 // The chapter has the full carousel; keep the pinned gallery to one shot per game.
@@ -208,6 +218,10 @@ useGsap(root, (context) => {
           <div v-for="stat in catalogStats" :key="stat.label">
             <dt class="latin">{{ stat.value }}</dt>
             <dd>{{ stat.label }}</dd>
+          </div>
+          <div class="payers">
+            <dt class="latin">{{ payerCount?.toLocaleString("zh-CN") ?? "—" }}</dt>
+            <dd><RouterLink to="/sponsors">累计付款人数<span aria-hidden="true"> ↗</span></RouterLink></dd>
           </div>
         </dl>
         <span class="scroll-cue" aria-hidden="true">Scroll<i /></span>
@@ -483,6 +497,21 @@ useGsap(root, (context) => {
   color: var(--fg-3);
   font-size: 13px;
   letter-spacing: 0.04em;
+}
+.payers {
+  position: relative;
+}
+.payers a {
+  color: var(--fg-2);
+  text-decoration: none;
+}
+.payers a::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.payers:hover a, .payers a:focus-visible {
+  color: var(--brand-a);
 }
 .scroll-cue {
   display: flex;
@@ -1003,6 +1032,21 @@ useGsap(root, (context) => {
 
 /* ---------- responsive ---------- */
 
+@media (max-width: 600px) {
+  .stats {
+    width: 100%;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .stats div {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stats dd {
+    font-size: 12px;
+    letter-spacing: 0;
+  }
+}
 @media (max-width: 899px) {
   .hero {
     justify-content: flex-start;

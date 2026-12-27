@@ -39,6 +39,12 @@ export const router = createRouter({
       beforeEnter: (to) => (postBySlug(String(to.params.slug)) ? true : "/blog"),
     },
     {
+      path: "/sponsors",
+      name: "sponsors",
+      component: () => import("./pages/SponsorsPage.vue"),
+      meta: { label: "赞助者鸣谢", caption: "Sponsors" },
+    },
+    {
       path: "/about",
       name: "about",
       component: () => import("./pages/AboutPage.vue"),

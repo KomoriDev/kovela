@@ -17,6 +17,7 @@ export interface AfdianOrder {
   out_trade_no: string;
   user_id: string;
   plan_id: string;
+  product_type?: number | string;
   status: number;
   total_amount: string;
   create_time?: number | string;

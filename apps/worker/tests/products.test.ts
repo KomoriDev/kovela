@@ -981,6 +981,64 @@ test('console: a transfer invalidates old receipts and never double-counts a sal
   assert.equal(JSON.stringify(await admin('audit')).includes(codes[0]),false);
 });
 
+test('public thanks count paid members before app and watch face buyers, without exposing profiles', async t => {
+  const { db, env } = await fixture(t);
+  await migrateAll(db);
+  env.ADMIN_KEY = 'e'.repeat(64);
+  const facePlan = 'f'.repeat(32), sku = 'a'.repeat(32);
+  await db.prepare('INSERT INTO astrobox_plans VALUES(?,?,?)').bind(facePlan, '表盘', sku).run();
+  const member = { plan_id: 'd'.repeat(32), product_type: 0, sku_detail: [] };
+  const face = { plan_id: facePlan, product_type: 1, sku_detail: [{ sku_id: sku, count: 1 }] };
+  const paid = (id: number, name: string, extra: Partial<AfdianOrder> = {}) => ({
+    ...orders[orderNo], user_id: id.toString(16).padStart(32, '0'), user_name: name,
+    remark: 'private', product_type: 1, ...extra,
+  });
+  const history = [
+    paid(1, '旧昵称', member), paid(1, '旧昵称'), paid(2, '蓝天'), paid(2, '蓝天'),
+    paid(3, '蓝天', face), paid(4, '', face), paid(5, '阿星星', { ...member, product_type: '0' }),
+    paid(6, '未付款', { ...member, status: 1 }), paid(7, '零元', { total_amount: '0' }),
+    paid(8, '兑换', { ...face, redeem_id: 'gift' }), paid(9, '自选', { ...member, plan_id: '' }),
+    paid(10, '其他商品', { plan_id: 'e'.repeat(32) }), paid(11, '其他型号', { plan_id: facePlan }),
+    paid(12, '星', member), paid(13, '类型缺失', { ...member, product_type: undefined }),
+  ].map((o, i) => ({ ...o, out_trade_no: `2026122712345678${i}` }));
+  const profiles = [{ user: { user_id: history[0].user_id, name: '新昵称' } }];
+  const worker = createWorker(async url => Response.json({ ec: 200, data: {
+    list: String(url).endsWith('/query-sponsor') ? profiles : history, total_page: 1,
+  } }));
+  async function sync(kind: string) {
+    const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/admin/syncStart', {
+      method: 'POST', headers: { Authorization: `Bearer ${env.ADMIN_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind }),
+    }), env);
+    assert.equal(response.status, 200);
+  }
+  async function sponsors() {
+    const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    const { members, buyers } = result;
+    const total = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors/count'), env);
+    assert.equal(total.status, 200);
+    assert.deepEqual(await total.json(), {
+      count: members.names.length + members.anonymous + buyers.names.length + buyers.anonymous,
+    });
+    return result;
+  }
+  await sync('sponsors');
+  assert.deepEqual(await sponsors(), { members: { names: [], anonymous: 0 }, buyers: { names: [], anonymous: 0 } });
+  await sync('orders');
+  assert.deepEqual(await sponsors(), {
+    members: { names: ['新***称', '阿***星'], anonymous: 1 },
+    buyers: { names: ['蓝***', '蓝***'], anonymous: 1 },
+  });
+  history[0].status = 3;
+  await sync('orders');
+  assert.deepEqual(await sponsors(), {
+    members: { names: ['阿***星'], anonymous: 1 },
+    buyers: { names: ['新***称', '蓝***', '蓝***'], anonymous: 1 },
+  });
+});
+
 test('history backfill is idempotent, retains zero-price orders and never delivers purchases', async t => {
   const { db, env } = await fixture(t);
   env.ADMIN_KEY = 'e'.repeat(64);

@@ -6,6 +6,7 @@ import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
 import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders } from './afdian-sync';
 import { creatorData, sendSupport } from './creator';
+import { publicSponsors, sponsorCount } from "./sponsors";
 import { astroboxRelay, manageRelay } from "./astrobox";
 import AfdianService, {
   AfdianError,
@@ -1182,6 +1183,10 @@ export function createWorker(
       products.some((product) => product.planIds.length > 0)
     );
     if(request.method==='GET'&&url.pathname==='/api/notices')return activeNotices(env.DB,'');
+    if (request.method === "GET" && url.pathname === "/api/sponsors")
+      return publicSponsors(env.DB);
+    if (request.method === "GET" && url.pathname === "/api/sponsors/count")
+      return sponsorCount(env.DB);
     if (request.method === "GET" && url.pathname === "/api/config")
       return {
         ...(url.searchParams.has('plugin')?{notices:await activeNotices(env.DB,url.searchParams.get('plugin')!).catch(()=>[])}:{}),
