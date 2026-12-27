@@ -14,8 +14,21 @@ type Task = {
   lease: string;
 };
 const kinds = ["missing", "orders", "sponsors", "plans"];
-const missing = `SELECT p.order_no FROM purchases p LEFT JOIN afdian_orders a USING(order_no) WHERE p.payment_status=2 AND p.order_no NOT LIKE '%:%' AND (p.amount_cents IS NULL OR a.created_at IS NULL)`;
-const scheduledMissing = `${missing} AND (p.amount_cents IS NULL OR a.synced_at IS NULL OR a.synced_at<unixepoch()-86400)`;
+// Membership orders have no purchases row. Include the reporting mirror itself,
+// but don't re-query known app, relay, custom or redeemed orders for badge data.
+function missingOrders(automatic: boolean) {
+  return `SELECT p.order_no FROM purchases p LEFT JOIN afdian_orders a USING(order_no)
+    WHERE p.payment_status=2 AND p.order_no NOT LIKE '%:%' AND (p.amount_cents IS NULL OR a.created_at IS NULL)
+    ${automatic ? "AND (p.amount_cents IS NULL OR a.synced_at IS NULL OR a.synced_at<unixepoch()-86400)" : ""}
+    UNION
+    SELECT a.order_no FROM afdian_orders a
+    WHERE a.payment_status=2 AND a.amount_cents>0 AND a.redeemed=0 AND a.plan_id<>'' AND a.matches='[]'
+      AND (a.product_type IS NULL OR (a.product_type=0 AND a.member_months IS NULL))
+      AND NOT EXISTS (SELECT 1 FROM astrobox_plans p WHERE p.plan_id=a.plan_id)
+      ${automatic ? "AND a.synced_at<unixepoch()-86400" : ""}`;
+}
+const missing = missingOrders(false);
+const scheduledMissing = missingOrders(true);
 
 function clean(value: unknown, limit = 160) {
   if (typeof value !== "string") return "";
@@ -152,6 +165,28 @@ function sponsorSnapshot(db: D1Database, row: Record<string, unknown>) {
   ];
 }
 
+// Called only with the independent query-order result, never the unsigned webhook fields.
+export async function syncMembership(db: D1Database, api: AfdianService, order: AfdianOrder) {
+  if (productType(order.product_type) !== 0 || !order.plan_id || order.redeem_id || !cents(order.total_amount))
+    return;
+  const statements = orderSnapshot(db, order, []);
+  if (!statements.length) return;
+  await db.batch(statements);
+
+  // query-order can omit the nickname. Don't wait for the daily profile import for a first-time member.
+  const buyer = order.user_id.toLowerCase();
+  if (await db.prepare("SELECT 1 FROM afdian_sponsors WHERE buyer_id=?").bind(buyer).first()) return;
+  try {
+    const { list } = await api.sponsorPage(1, buyer);
+    const profile = list.find(({ user }) => object(user) && user.user_id === buyer);
+    if (profile) await db.batch(sponsorSnapshot(db, profile));
+  } catch (error) {
+    if (!(error instanceof AfdianError)) throw error;
+    // The verified membership is already saved. The profile sync can fill the avatar later.
+    console.warn("Afdian member profile unavailable", error.code);
+  }
+}
+
 export async function storeOrders(
   db: D1Database,
   orders: AfdianOrder[],
@@ -242,7 +277,7 @@ export async function importStep(
       const lastOrder = cursor.slice(prefix.length);
       const rows = (
         await db
-          .prepare(`${selection} AND p.order_no>? ORDER BY p.order_no LIMIT 11`)
+          .prepare(`SELECT order_no FROM (${selection}) WHERE order_no>? ORDER BY order_no LIMIT 11`)
           .bind(lastOrder)
           .all<{ order_no: string }>()
       ).results;

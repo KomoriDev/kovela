@@ -219,8 +219,8 @@ export default class AfdianService extends Service {
       .filter((order) => numbers.includes(order.out_trade_no));
   }
 
-  async sponsorPage(page: number) {
-    return resultPage(await this.call("query-sponsor", { page }), page);
+  async sponsorPage(page: number, userId?: string) {
+    return resultPage(await this.call("query-sponsor", { page, user_id: userId }), page);
   }
 
   async plan(id: string) {

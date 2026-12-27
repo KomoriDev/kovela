@@ -203,9 +203,13 @@ export function astroboxRelay(
         )
         .bind(order.out_trade_no, payload, order.plan_id)
         .run();
-      // A non-Kovela plan without a rule (or an existing receipt) needs no other processing.
-      if (result.meta.changes) await deliver(order.out_trade_no);
-      return true;
+      if (result.meta.changes) {
+        await deliver(order.out_trade_no);
+        return true;
+      }
+      // An existing receipt belongs to the relay. An unconfigured plan may be a membership.
+      return !!(await db.prepare("SELECT 1 FROM astrobox_plans WHERE plan_id=?")
+        .bind(order.plan_id).first());
     },
     async flush() {
       await db

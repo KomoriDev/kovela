@@ -4,7 +4,7 @@ import { stamp, useAdmin } from "../admin";
 const { call, busy, run, error, notice } = useAdmin();
 const names: Record<string, string> = {
   orders: "全量订单",
-  missing: "补全历史金额与时间",
+  missing: "补全历史订单与会员月数",
   sponsors: "赞助者资料",
   plans: "商品与型号",
 };
@@ -136,8 +136,7 @@ onBeforeUnmount(() => {
           ><small>最近扫描：{{ stamp(info.last_auto) }}</small>
         </div>
         <p class="muted">
-          每 15
-          分钟随补单扫描近期订单；自动补全历史缺失数据。赞助者和商品首次同步后每天更新。关闭不影响正常发货，也不会取消已排队的任务。
+          会员开通或续费在收到通知并核单后更新。每 15 分钟扫描近期订单，分批补全历史订单的金额、时间、方案类型和会员月数。赞助者和商品首次同步后每天更新。关闭不影响订单通知、正常发货和已排队的任务。
         </p>
       </section>
       <div class="metrics">

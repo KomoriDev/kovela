@@ -4,7 +4,7 @@ import { adminRankGames, saveRankGame } from "./rank-catalog";
 import { HttpError, digest, randomToken } from "./http";
 import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
-import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders } from './afdian-sync';
+import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders, syncMembership } from './afdian-sync';
 import { creatorData, sendSupport } from './creator';
 import { publicSponsors, sponsorAvatar, sponsorCount } from "./sponsors";
 import { astroboxRelay, manageRelay } from "./astrobox";
@@ -1282,13 +1282,12 @@ export function createWorker(
         return { ec: 200, em: "" };
       try {
         const order = await eligible(api, data.order.out_trade_no, "pending");
-        await deliverPurchaseGuide(
-          env,
-          api,
-          order,
-          products.filter((product) => matchesProduct(order, product)),
-          '爱发电 Webhook 已核验',
-        );
+        const purchased = products.filter((product) => matchesProduct(order, product));
+        if (purchased.length) {
+          await deliverPurchaseGuide(env, api, order, purchased, '爱发电 Webhook 已核验');
+        } else {
+          await syncMembership(env.DB, api, order);
+        }
       } catch (error) {
         if (error instanceof HttpError && error.code === "ORDER_NOT_FOUND") {
           const status = Number(data.order.status);

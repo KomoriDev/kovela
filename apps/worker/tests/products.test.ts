@@ -981,6 +981,104 @@ test('console: a transfer invalidates old receipts and never double-counts a sal
   assert.equal(JSON.stringify(await admin('audit')).includes(codes[0]),false);
 });
 
+test('verified membership webhooks update the badge immediately without issuing products or replaying relays', async t => {
+  const { db, env } = await fixture(t);
+  await migrateAll(db);
+  const member = {
+    ...orders[orderNo], plan_id: 'd'.repeat(32), product_type: 0, month: 2, sku_detail: [],
+  };
+  const renewal = { ...member, out_trade_no: bundleNo, month: 4 };
+  const face = { ...member, out_trade_no: redeemedNo, plan_id: 'f'.repeat(32) };
+  const pending = { ...member, out_trade_no: unpaidNo };
+  const confirmed = [member, renewal, face];
+  const profiles: string[] = [];
+  let forwards = 0;
+  const worker = createWorker(async (input, init) => {
+    if (String(input).includes('astrobox-api.')) {
+      forwards++;
+      return Response.json({ ec: 200 });
+    }
+    const params = JSON.parse(JSON.parse(String(init?.body)).params);
+    if (String(input).endsWith('/query-sponsor')) {
+      profiles.push(params.user_id);
+      const user = { user_id: buyer, name: '新会员', avatar: 'https://pic1.afdiancdn.com/user/avatar.png' };
+      return Response.json({ ec: 200, data: { list: [{ user }] } });
+    }
+    assert.ok(String(input).endsWith('/query-order'));
+    return Response.json({ ec: 200, data: { list: confirmed.filter(o => o.out_trade_no === params.out_trade_no) } });
+  });
+  async function notify(order: AfdianOrder) {
+    const signature = sign('sha256', Buffer.from(order.out_trade_no + buyer + order.plan_id + order.total_amount), providerKey.privateKey);
+    const response = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/api/webhooks/afdian?token=${env.WEBHOOK_TOKEN}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ec: 200, data: { type: 'order', order: { ...order, month: 24 }, sign: signature.toString('base64') } }),
+    }), env);
+    assert.equal(response.status, 200);
+  }
+  async function members() {
+    const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
+    return (await response.json()).members;
+  }
+  await notify(pending);
+  assert.deepEqual(await members(), { items: [], anonymous: 0 }, 'unsigned duration alone cannot create membership');
+  await notify(member);
+  const first = await members();
+  assert.match(first.items[0].avatar, /^\/api\/sponsors\/avatars\//);
+  assert.equal(first.items[0].name, '新***员');
+  assert.equal(first.items[0].badge, 2);
+  await notify(member);
+  assert.deepEqual(await members(), first);
+  await notify(renewal);
+  assert.equal((await members()).items[0].badge, 6);
+  assert.deepEqual(profiles, [buyer]);
+  await db.prepare('INSERT INTO astrobox_plans VALUES(?,?,?)').bind(face.plan_id, '表盘', '').run();
+  await notify(face);
+  await notify(face);
+  assert.equal(forwards, 1);
+  assert.equal(await db.prepare('SELECT count(*) n FROM afdian_orders').first('n'), 2);
+  for (const table of ['purchases', 'entitlements', 'outbox']) {
+    assert.equal(await db.prepare(`SELECT count(*) n FROM ${table}`).first('n'), 0);
+  }
+});
+
+test('scheduled jobs recover recent members and backfill old mirror-only orders across batches', async t => {
+  const { db, env } = await fixture(t);
+  await migrateAll(db);
+  const history = Array.from({ length: 11 }, (_, i) => ({
+    ...orders[orderNo], out_trade_no: `2026101312345678${String(i).padStart(2, '0')}`,
+    user_name: '老会员', plan_id: 'd'.repeat(32), product_type: 0, month: 1, sku_detail: [],
+  }));
+  const recent = { ...history[0], out_trade_no: bundleNo, month: 1 };
+  const insert = db.prepare(`INSERT INTO afdian_orders
+    (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type)
+    VALUES (?,?,?,2,500,'老会员','','',0,'[]','[]',1,?)`);
+  await db.batch(history.map((o, i) => insert.bind(o.out_trade_no, buyer, o.plan_id, i === 0 ? 0 : null)));
+  const batches: string[][] = [];
+  const worker = createWorker(async (url, init) => {
+    assert.ok(String(url).endsWith('/query-order'));
+    const params = JSON.parse(JSON.parse(String(init?.body)).params);
+    if (params.page) return Response.json({ ec: 200, data: { list: [recent], total_page: 1 } });
+    const ids = params.out_trade_no.split(',');
+    batches.push(ids);
+    return Response.json({ ec: 200, data: { list: history.filter(o => ids.includes(o.out_trade_no)) } });
+  });
+  const tick = (cron: string) => worker.scheduled({ cron } as ScheduledController, env);
+  await db.prepare('UPDATE afdian_settings SET auto_sync=0').run();
+  await tick('*/15 * * * *');
+  assert.deepEqual(batches, []);
+  await db.prepare('UPDATE afdian_settings SET auto_sync=1').run();
+  await tick('*/15 * * * *');
+  await tick('* * * * *');
+  assert.deepEqual(batches.map(ids => ids.length), [10, 1]);
+  assert.deepEqual(batches.flat(), history.map(o => o.out_trade_no));
+  const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
+  assert.deepEqual((await response.json()).members.items, [{ name: '老***员', avatar: null, badge: 12 }]);
+  await db.prepare("UPDATE afdian_tasks SET updated_at=1 WHERE kind='missing'").run();
+  await tick('*/15 * * * *');
+  assert.equal(batches.length, 2, 'completed orders are not requested again');
+  assert.equal(await db.prepare('SELECT count(*) n FROM purchases').first('n'), 0);
+});
+
 test('public thanks count paid members before app and watch face buyers, without exposing profiles', async t => {
   const { db, env } = await fixture(t);
   await migrateAll(db);
