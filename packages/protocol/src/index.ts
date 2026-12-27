@@ -27,6 +27,13 @@ export interface ProductConfig {
   editions?: ProductEdition[];
 }
 
+export type MemberBadge = 1 | 2 | 3 | 6 | 12 | 24;
+
+export interface SponsorGroup {
+  items: { name: string; avatar: string | null; badge?: MemberBadge }[];
+  anonymous: number;
+}
+
 export interface PublicProduct {
   productId: string;
   productName: string;

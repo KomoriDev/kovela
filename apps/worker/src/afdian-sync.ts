@@ -74,14 +74,16 @@ export function orderSnapshot(
   )
     return [];
   const buyer = o.user_id.toLowerCase();
+  const months = typeof o.month === "string" ? Number(o.month) : o.month;
   return [
     db
       .prepare(
-        `INSERT INTO afdian_orders(order_no,buyer_id,plan_id,payment_status,amount_cents,created_at,buyer_name,title,remark,show_cents,discount_cents,redeemed,skus,matches,product_type,synced_at)
- SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,unixepoch()
+        `INSERT INTO afdian_orders(order_no,buyer_id,plan_id,payment_status,amount_cents,created_at,buyer_name,title,remark,show_cents,discount_cents,redeemed,skus,matches,product_type,member_months,synced_at)
+ SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,unixepoch()
  WHERE NOT EXISTS (SELECT 1 FROM purchases WHERE order_no=?1 AND lower(buyer_id)<>?2)
  ON CONFLICT(order_no) DO UPDATE SET payment_status=excluded.payment_status,amount_cents=excluded.amount_cents,
  product_type=coalesce(excluded.product_type,product_type),
+ member_months=coalesce(excluded.member_months,member_months),
  created_at=coalesce(excluded.created_at,created_at),buyer_name=coalesce(nullif(excluded.buyer_name,''),buyer_name),
  title=coalesce(nullif(excluded.title,''),title),remark=excluded.remark,show_cents=excluded.show_cents,discount_cents=excluded.discount_cents,
  redeemed=excluded.redeemed,skus=excluded.skus,matches=excluded.matches,synced_at=excluded.synced_at
@@ -103,6 +105,7 @@ export function orderSnapshot(
         JSON.stringify(skuList(o.sku_detail)),
         JSON.stringify(matches),
         productType(o.product_type),
+        months && Number.isSafeInteger(months) && months > 0 ? months : null,
       ),
   ];
 }

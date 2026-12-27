@@ -1,11 +1,13 @@
+import type { SponsorGroup } from "@kovela/protocol";
 import { HttpError } from "./http";
 
 export const sponsorAvatarSource = /^https:\/\/[\w.-]+\.afdiancdn\.com\//i;
 const avatarPrefix = "/api/sponsors/avatars/";
+const milestones = [24, 12, 6, 3, 2] as const;
 
 // Only count verified Afdian purchases. A sponsor profile alone can be a redemption.
 const classified = `WITH classified AS (
-        SELECT o.buyer_id, o.buyer_name,
+        SELECT o.buyer_id, o.buyer_name, o.member_months,
           CASE
             WHEN o.matches <> '[]' THEN 1
             WHEN p.plan_id IS NOT NULL AND (p.sku_ids = '' OR EXISTS (
@@ -29,26 +31,34 @@ export async function publicSponsors(db: D1Database) {
   const { results } = await db
     .prepare(
       `${classified}, buyers AS (
-        SELECT buyer_id, max(tier) tier, max(buyer_name) order_name
+        SELECT buyer_id, max(tier) tier, max(buyer_name) order_name,
+          coalesce(sum(member_months) FILTER (WHERE tier = 2), 0) months
         FROM classified WHERE tier IS NOT NULL GROUP BY buyer_id
       ), names AS (
-        SELECT tier, coalesce(nullif(s.name, ''), order_name) nickname,
+        SELECT tier, months, coalesce(nullif(s.name, ''), order_name) nickname,
           CASE WHEN length(s.name) >= 2 THEN s.avatar_key END avatar_key
         FROM buyers LEFT JOIN afdian_sponsors s USING(buyer_id)
       )
-      SELECT tier, avatar_key, CASE WHEN length(nickname) >= 2 THEN substr(nickname, 1, 1) || '***' ||
+      SELECT tier, months, avatar_key, CASE WHEN length(nickname) >= 2 THEN substr(nickname, 1, 1) || '***' ||
         CASE WHEN length(nickname) > 2 THEN substr(nickname, -1) ELSE '' END END AS masked
       FROM names ORDER BY masked COLLATE NOCASE`,
     )
-    .all<{ tier: 1 | 2; masked: string | null; avatar_key: string | null }>();
+    .all<{ tier: 1 | 2; months: number; masked: string | null; avatar_key: string | null }>();
 
-  type Group = { items: { name: string; avatar: string | null }[]; anonymous: number };
-  const members: Group = { items: [], anonymous: 0 };
-  const buyers: Group = { items: [], anonymous: 0 };
-  for (const { tier, masked, avatar_key } of results) {
+  const members: SponsorGroup = { items: [], anonymous: 0 };
+  const buyers: SponsorGroup = { items: [], anonymous: 0 };
+  for (const { tier, months, masked, avatar_key } of results) {
     const group = tier === 2 ? members : buyers;
-    if (masked) group.items.push({ name: masked, avatar: avatar_key ? avatarPrefix + avatar_key : null });
-    else group.anonymous++;
+    if (!masked) {
+      group.anonymous++;
+      continue;
+    }
+    const person: SponsorGroup["items"][number] = {
+      name: masked,
+      avatar: avatar_key ? avatarPrefix + avatar_key : null,
+    };
+    if (tier === 2) person.badge = milestones.find((threshold) => months >= threshold) ?? 1;
+    group.items.push(person);
   }
   return { members, buyers };
 }

@@ -994,12 +994,14 @@ test('public thanks count paid members before app and watch face buyers, without
     remark: 'private', product_type: 1, ...extra,
   });
   const history = [
-    paid(1, '旧昵称', member), paid(1, '旧昵称'), paid(2, '蓝天'), paid(2, '蓝天'),
+    paid(1, '旧昵称', member), paid(1, '旧昵称', { month: 24 }), paid(2, '蓝天'), paid(2, '蓝天'),
     paid(3, '蓝天', face), paid(4, '', face), paid(5, '阿星星', { ...member, product_type: '0' }),
     paid(6, '未付款', { ...member, status: 1 }), paid(7, '零元', { total_amount: '0' }),
     paid(8, '兑换', { ...face, redeem_id: 'gift' }), paid(9, '自选', { ...member, plan_id: '' }),
     paid(10, '其他商品', { plan_id: 'e'.repeat(32) }), paid(11, '其他型号', { plan_id: facePlan }),
     paid(12, '星', member), paid(13, '类型缺失', { ...member, product_type: undefined }),
+    paid(5, '阿星星', { ...member, month: '2' }), paid(5, '阿星星', { ...member, month: 1 }),
+    paid(5, '阿星星', { ...member, month: 12, redeem_id: 'gift' }),
   ].map((o, i) => ({ ...o, out_trade_no: `2026122712345678${i}` }));
   const source = `https://pic1.afdiancdn.com/user/${history[0].user_id}/avatar/test.png`;
   const profiles = [
@@ -1044,9 +1046,9 @@ test('public thanks count paid members before app and watch face buyers, without
   assert.match(avatar, /^\/api\/sponsors\/avatars\/[a-f0-9]{32}$/);
   assert.ok(!avatar.includes(history[0].user_id));
   const memberProfile = { name: '新***称', avatar };
-  const star = { name: '阿***星', avatar: null }, blue = { name: '蓝***', avatar: null };
+  const star = { name: '阿***星', avatar: null, badge: 3 }, blue = { name: '蓝***', avatar: null };
   assert.deepEqual(list, {
-    members: { items: [memberProfile, star], anonymous: 1 },
+    members: { items: [{ ...memberProfile, badge: 1 }, star], anonymous: 1 },
     buyers: { items: [blue, blue], anonymous: 1 },
   });
   const getAvatar = () => worker.fetch(new Request(env.PUBLIC_ORIGIN + avatar), env);
@@ -1076,6 +1078,21 @@ test('public thanks count paid members before app and watch face buyers, without
   await sync('orders');
   assert.notEqual((await sponsors()).members.items[0].avatar, avatar);
   assert.equal((await getAvatar()).status, 404);
+});
+
+test('member badges expose only the highest reached milestone, not the exact paid duration', async t => {
+  const { db, env, worker } = await fixture(t);
+  await migrateAll(db);
+  const months = [1, 2, 3, 5, 6, 11, 12, 23, 24, 36];
+  const insert = db.prepare(`INSERT INTO afdian_orders
+    (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type,member_months)
+    VALUES (?1,?1,'member',2,500,?1,'','',0,'[]','[]',unixepoch(),0,?2)`);
+  await db.batch(months.map((duration, i) => insert.bind(`${i}号`, duration)));
+  const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
+  const { members } = await response.json();
+  assert.deepEqual(members.items, [1, 2, 3, 3, 6, 6, 12, 12, 24, 24].map((badge, i) => ({
+    name: `${i}***`, avatar: null, badge,
+  })));
 });
 
 test('admin distinguishes AstroBox plans and SKU filters from local licenses and memberships', async t => {
