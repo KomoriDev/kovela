@@ -1,6 +1,6 @@
 //! Only the account-scoped management key is portable. Never export the seed,
 //! session token, account id, or the installation identifier.
-use super::{Backend, SessionMode, Tone, backend, confirm, dialog, notify, session, store, with};
+use super::{Backend, SessionMode, Tone, api, backend, confirm, dialog, notify, session, store, with};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -74,20 +74,99 @@ async fn run(export: bool) -> Result<(), String> {
         let restored = session(None, SessionMode::Renew).await.map_err(|e| e.message)?;
         if !restored.can_manage || restored.player.id != active.player.id { return Err("未能恢复管理权限".into()); }
         notify("已恢复本账号的排行榜管理权限", Tone::Success);
-        super::schedule(super::TIMER_BOARD, 1);
+        super::enqueue(super::Job::Board);
     }
     Ok(())
 }
 
-pub(super) async fn handle(id: &str) {
-    let export = id == "management-export";
+pub(super) async fn handle(export: bool) {
     if export && !confirm("备份排行榜管理凭据", "此文件包含未加密的管理密钥，可用于修改资料、读取云进度或删除成绩。请保存到私人安全位置，不要发送给他人。", "选择位置").await { return; }
     if let Err(message) = run(export).await { notify(message, Tone::Error); }
+}
+
+pub(super) enum Pairing { Request, Approve, Reset }
+
+fn pairing_code(input: &str) -> Result<String, String> {
+    let code: String = input.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+    if code.len() != 10 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("请输入新设备显示的 10 位配对码".into());
+    }
+    Ok(code.to_ascii_uppercase())
+}
+
+fn pairing_error(error: api::ApiError) -> String {
+    match error.status {
+        404 => "服务暂不支持配对，请使用管理凭据备份文件".into(),
+        401 => "登录已失效，请刷新排行榜后重试".into(),
+        _ => error.message,
+    }
+}
+
+async fn run_pairing(action: Pairing) -> Result<(), String> {
+    let player = with(|s| s.settings.session.as_ref().map(|v| v.player.id.clone())).ok_or("请刷新排行榜")?;
+    let request = matches!(action, Pairing::Request);
+    let code = match action {
+        Pairing::Request => None,
+        Pairing::Approve => {
+            let input = dialog::show_dialog(dialog::DialogType::Input, dialog::DialogStyle::Website, dialog::DialogInfo {
+                title: "授权新设备".into(),
+                content: "只输入你自己新设备上显示的配对码。不要输入他人发来的码。".into(),
+                buttons: vec![
+                    dialog::DialogButton { id: "cancel".into(), primary: false, content: "取消".into() },
+                    dialog::DialogButton { id: "next".into(), primary: true, content: "下一步".into() },
+                ],
+            }).await;
+            if input.clicked_btn_id != "next" { return Ok(()); }
+            let code = pairing_code(&input.input_result)?;
+            let warning = format!("请核对新设备上的配对码：{} {}。授权后，对方可以读取云进度、修改资料和删除全部排行榜数据。", &code[..5], &code[5..]);
+            if !confirm("确认是你的设备？", &warning, "确认授权").await { return Ok(()); }
+            Some(code)
+        }
+        Pairing::Reset => {
+            if !confirm("撤销全部配对？", "已配对设备及其凭据备份将失去管理权限，待确认的配对码也会失效。原管理凭据和云端数据不受影响。", "撤销配对").await { return Ok(()); }
+            None
+        }
+    };
+    // The account can change while either native dialog is open. A requesting
+    // device needs a fresh session so even a pre-pairing install has key proof.
+    let mode = if request { SessionMode::Refresh } else { SessionMode::Reuse };
+    let saved = session(None, mode).await.map_err(|e| e.message)?;
+    if saved.server != store::OFFICIAL_SERVER || saved.player.id != player {
+        return Err("账号或服务已切换，请刷新后重试".into());
+    }
+    if request {
+        if saved.can_manage {
+            notify("本机已获得管理权限", Tone::Success);
+            return Ok(());
+        }
+        let code = pairing_code(&api::pairing_code(&saved.token).await.map_err(pairing_error)?)?;
+        with(|s| s.pairing_code = Some((code, super::now_ms() + 300_000)));
+        notify("请在原管理设备上输入下方配对码", Tone::Info);
+        return Ok(());
+    }
+    if !saved.can_manage || saved.paired { return Err("请使用原管理设备".into()); }
+    let profile = with(|s| s.profile.clone()).ok_or("请先登录 AstroBox")?;
+    let key = store::owner_key(&saved.server, &profile.source, &profile.id).ok_or("未找到管理凭据")?;
+    api::authorize_device(&saved.token, &profile, &key, code.as_deref()).await.map_err(pairing_error)?;
+    notify(if code.is_some() { "授权成功，请在新设备上刷新管理权限" } else { "已撤销全部配对" }, Tone::Success);
+    Ok(())
+}
+
+pub(super) async fn pair(action: Pairing) {
+    if let Err(message) = run_pairing(action).await { notify(message, Tone::Error); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accept_grouped_codes_but_never_truncate_or_substitute_characters() {
+        assert_eq!(pairing_code(" 0a12b-34C5D ").unwrap(), "0A12B34C5D");
+        for bad in ["", "01 234", "01234567890", "O123456789", "01234567中", "<0123456789>"] {
+            assert!(pairing_code(bad).is_err());
+        }
+    }
+
     #[test]
     fn backup_must_match_server_account_and_player() {
         let scope = store::scope("https://rank.example", "host", "1");

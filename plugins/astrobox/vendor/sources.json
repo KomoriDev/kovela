@@ -1,0 +1,33 @@
+{
+  "AstroBox-NG-Module-PluginSystem": {
+    "source": "https://github.com/AstralSightStudios/AstroBox-NG-Module-PluginSystem/tree/6910c2b12bc384f6603ac4b3f856460ec70859d6/sdk/v5",
+    "files": {
+      "vendor/astrobox-plugin-v5/LICENSE": "7f8f48e4266aa8fd3033dfaa4bb7f6e83a60c6e099f82d4959b81de90e67cd8f",
+      "vendor/astrobox-plugin-v5/bin/astrobox-pack.js": "7f50bfd438a6e67e6d7e8e069bd3529f7884bcc6bfdd4beaaedea207d527e922",
+      "vendor/astrobox-plugin-v5/package.json": "64b09817536c17aed894418409a7c0988284b4a5497a1b97c430a4048293eef0",
+      "vendor/astrobox-plugin-v5/src/navigation-dom.d.ts": "4ac33f01845a2ffc592aa3bf5385811a685c4237b2fdaa86fd46ecb4e8575a05",
+      "vendor/astrobox-plugin-v5/src/navigation-dom.js": "7cddc64d2f2f2d576a0e4238b1293b2554a52c5486ef83d9a0108d22dcb2111e",
+      "vendor/astrobox-plugin-v5/src/navigation.css": "ae7136b259af2ed2f0fcb7814d84ad2b933e6969bb548e6215e5782602aa7424",
+      "vendor/astrobox-plugin-v5/src/navigation.d.ts": "e4abe67fcf30f13fba6daa6fbea841170da54a70bb5e8685a2521d3c574742a7",
+      "vendor/astrobox-plugin-v5/src/navigation.js": "2c0b36984e3fef3805c706631cc595f922a53a1711c76a35099706ce12238228",
+      "vendor/astrobox-plugin-v5/src/pack.js": "5e163f66b6b71c4fa104d5a799da38c2e4eeb02ae702fe7a29900c558ac8c51c",
+      "vendor/astrobox-plugin-v5/src/web.d.ts": "66c012f5f86de216a04491d778a6f288b79ab44f8eab53dcd23d7acc592f25d6",
+      "vendor/astrobox-plugin-v5/src/web.js": "5ac125caf4a54f8918441930995bc36418eeec9cda567c5c645b4c1a0898e1fe"
+    }
+  },
+  "AstroBox-Plugin-WIT": {
+    "source": "https://github.com/AstralSightStudios/AstroBox-Plugin-WIT/tree/571123672aa40ac2e22202872b7f191dd94c6675",
+    "files": {
+      "wit/LICENSE": "2025db477d3e75ab1494ca32f518d27e7bceddbbd5d0b418cf5ae18a4a5b7e7f",
+      "wit/WASI-LICENSE": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+      "wit/deps/astrobox-psys-host-v4.wit": "3a738461e869d0ea71e6205335f6913c995856eee193595b96296492c0b48770",
+      "wit/deps/astrobox-psys-host.wit": "5708ac468a8376eb1fb53db3e84fa47e584acc4ef11923e3537761070deeaa6a",
+      "wit/deps/astrobox-psys-plugin-v4.wit": "f6424e862f152ade521fa0814d5259d9b1329a48630e9b269cf07aad1e4bba8e",
+      "wit/deps/astrobox-psys-plugin.wit": "95acbef9cfeea4f001460ff462211f3b33ea57316bc0a2ac482c98b2a0185c27",
+      "wit/deps/astrobox-psys-web-v5.wit": "ab367569de847037da194d3bf65cfcd23533b432b340778dad2a78b749722751",
+      "wit/deps/wasi-clocks.wit": "5b59398732d19f6e327b1693c851a690bdf30e86cbf755d5a53b2fe7d6f2775e",
+      "wit/deps/wasi-sockets.wit": "9ea0d8bbd63773ee67ee58f4dbb1a4ad5ec250ed79487ed847715c0b87ee95cf",
+      "wit/main.wit": "26703575d6d9247efcc688e532326b281d415bce68cad672db6e12b5e4496a3b"
+    }
+  }
+}

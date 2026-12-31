@@ -1,6 +1,6 @@
-//! 会员订单只在管理终端主动提交时使用，不进入插件状态、备份或手环消息。
+//! 徽章只在官方排行榜自动识别。爱发电 ID 不进入网页、备份、手环或自定义服务。
 
-use super::{State, Tone, api, confirm, dialog, notify, session, store, with};
+use super::{State, Tone, api, notify, session, store, with};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageFormat, imageops::FilterType};
 use serde::{Deserialize, Deserializer};
@@ -40,6 +40,12 @@ static BADGES: [Badge; 6] = [
     badge!(24, "会员 2 年 · 宇宙球", "24-months.png"),
 ];
 
+pub(super) fn catalog() -> serde_json::Value {
+    serde_json::Value::Object(BADGES.iter().map(|b| {
+        (b.months.to_string(), serde_json::json!({"label": b.label, "source": b.source.as_str()}))
+    }).collect())
+}
+
 pub(super) fn lookup(months: u8) -> Option<&'static Badge> {
     BADGES.iter().find(|b| b.months == months)
 }
@@ -57,55 +63,77 @@ pub(super) fn manager(s: &State) -> Option<&store::SavedSession> {
         .then_some(saved)
 }
 
-pub(super) async fn handle(remove: bool) {
-    let Some(player) = with(|s| manager(s).map(|saved| saved.player.id.clone())) else { return };
-    let order = if remove {
-        if !confirm("解除会员绑定", "所有游戏的排行榜将不再显示你的徽章。不会取消爱发电会员。", "解除绑定").await { return; }
-        None
-    } else {
-        let result = dialog::show_dialog(dialog::DialogType::Input, dialog::DialogStyle::Website, dialog::DialogInfo {
-            title: "绑定会员徽章".into(),
-            content: "请输入本人已支付的爱发电会员订单号（16～32 位数字）。仅提交给 Kovela 官方服务核验，绑定后公开展示徽章。".into(),
-            buttons: vec![
-                dialog::DialogButton { id: "cancel".into(), primary: false, content: "取消".into() },
-                dialog::DialogButton { id: "link".into(), primary: true, content: "绑定并展示".into() },
-            ],
-        }).await;
-        if result.clicked_btn_id != "link" { return; }
-        match crate::normalize_order(&result.input_result) {
-            Ok(order) => Some(order),
-            Err(message) => return notify(message, Tone::Error),
+#[derive(Default, Debug, PartialEq)]
+pub(super) enum Binding {
+    #[default]
+    Unavailable,
+    Unlinked,
+    Linked(String),
+}
+
+impl Binding {
+    pub(super) fn from_host(bindings: Vec<super::account::Binding>) -> Self {
+        match crate::identity::afdian_binding(bindings) {
+            Ok(Some(id)) => Self::Linked(id),
+            Ok(None) => Self::Unlinked,
+            Err(_) => Self::Unavailable,
         }
-    };
-    // 对话框打开期间可能切换账号或服务。重新读取宿主账号，并且只接受原来的管理身份。
-    let saved = match session(None, super::SessionMode::Reuse).await {
-        Ok(saved) => saved,
-        Err(refusal) => return notify(refusal.message, Tone::Error),
-    };
-    if saved.player.id != player || !with(|s| manager(s) == Some(&saved)) {
-        return notify("账号、权限或服务已切换，请刷新后重试", Tone::Error);
     }
-    match api::update_badge(&saved.token, order).await {
+
+    // Absent means no change, null means confirmed unlink.
+    pub(super) fn include(&self, server: &str, fields: &mut serde_json::Value) {
+        if server != store::OFFICIAL_SERVER { return; }
+        match self {
+            Self::Unavailable => {}
+            Self::Unlinked => fields["afdianUserId"] = serde_json::Value::Null,
+            Self::Linked(id) => fields["afdianUserId"] = serde_json::json!(id),
+        }
+    }
+}
+
+pub(super) async fn set_hidden(hidden: bool) {
+    let Some(player) = with(|s| manager(s).map(|saved| saved.player.id.clone())) else { return };
+    let saved = match session(None, super::SessionMode::Reuse).await {
+        Ok(saved) if saved.player.id == player && with(|s| manager(s) == Some(&saved)) => saved,
+        Ok(_) => return notify("账号、权限或服务已切换，请刷新后重试", Tone::Error),
+        Err(error) => return notify(error.message, Tone::Error),
+    };
+    match api::set_badge_hidden(&saved.token, hidden).await {
         Ok(me) => {
-            let visible = me.player.badge.is_some();
-            if !super::apply_change(saved, me) { return; }
-            let message = if remove { "已解除会员绑定" } else if visible { "已绑定并展示会员徽章" } else { "已绑定会员，当前资料未公开展示徽章" };
-            notify(message, Tone::Success);
+            if super::apply_change(saved, me) {
+                notify(if hidden { "已隐藏会员徽章，排名不受影响" } else { "已允许展示有效会员徽章" }, Tone::Success);
+            }
         }
-        Err(error) => {
-            let message = match error.status {
-                401 => "登录已失效，请返回排行榜刷新后重试".into(),
-                429 => "操作过于频繁，请稍后重试".into(),
-                _ => error.message,
-            };
-            notify(format!("会员徽章设置失败：{message}"), Tone::Error);
-        }
+        Err(error) => notify(format!("会员徽章设置失败：{}", error.message), Tone::Error),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_unlink_clears_the_binding_and_custom_services_never_receive_it() {
+        use super::super::account::{Binding as HostBinding, BindingStatus};
+        let host = |status, id: Option<String>| HostBinding {
+            provider: "afdian".into(), status, id, username: None, display_name: None, avatar: None,
+        };
+        let linked = Binding::from_host(vec![host(BindingStatus::Linked, Some("A".repeat(32)))]);
+        let mut body = serde_json::json!({});
+        linked.include("https://rank.example", &mut body);
+        linked.include("local", &mut body);
+        assert_eq!(body, serde_json::json!({}));
+        linked.include(store::OFFICIAL_SERVER, &mut body);
+        assert_eq!(body["afdianUserId"], "a".repeat(32));
+        for invalid in [vec![], vec![host(BindingStatus::Unavailable, None)],
+            vec![host(BindingStatus::Linked, None)], vec![host(BindingStatus::Linked, Some("bad".into()))]] {
+            let mut payload = serde_json::json!({});
+            Binding::from_host(invalid).include(store::OFFICIAL_SERVER, &mut payload);
+            assert!(payload.get("afdianUserId").is_none());
+        }
+        Binding::from_host(vec![host(BindingStatus::Unlinked, None)]).include(store::OFFICIAL_SERVER, &mut body);
+        assert_eq!(body, serde_json::json!({"afdianUserId":null}));
+    }
 
     #[test]
     fn only_supported_numeric_badges_are_forwarded() {

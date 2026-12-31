@@ -1,24 +1,32 @@
 {
+  "id": "icu.komoridevs.kovela",
   "name": "Kovela",
   "icon": "icon.png",
-  "version": "2.2.0",
-  "description": "集成 Kovela 激活 / 排行榜服务",
+  "version": "2.3.0",
+  "description": "Kovela 应用激活与游戏排行榜",
   "author": "Komorebi",
   "website": "https://kovela.komoridevs.icu",
+  "api_level": 5,
+  "runtime": "component",
+  "wasi_version": 2,
   "entry": "kovela_astrobox.wasm",
-  "wasi_version": 3,
-  "api_level": 4,
+  "web_entry": "index.html",
+  "storage_dirs": true,
   "permissions": [
     "network",
     "device",
     "interconnect",
     "thirdpartyapp",
     "register_interconnect_recv",
-    "timer",
     "clipboard.read",
     "clipboard.write",
     "account.profile",
     "os.device-id"
   ],
-  "additional_files": []
+  "additional_files": [
+    "index.html",
+    "astrobox-sdk-LICENSE",
+    "astrobox-wit-LICENSE",
+    "WASI-LICENSE"
+  ]
 }

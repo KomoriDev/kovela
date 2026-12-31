@@ -1,7 +1,7 @@
-use super::protocol::{Message, Request};
+use super::protocol::Request;
 use crate::astrobox::psys_host_v4::device::DeviceInfo;
 
-// Level 4 只有连接名，不能把用户自定义的文本或蓝牙地址当作公开型号。
+// 连接名可能包含自定义文本或蓝牙地址，不能直接作为公开型号。
 // 只输出表中常量，代号与手环 SDK 的 productNames 一致。
 const MODELS: &[(&str, &[&str])] = &[
     ("Xiaomi Smart Band 9", &["小米手环9", "小米手环9 陶瓷特别版", "miwear.watch.n66cn", "miwear.watch.n66gl"]),
@@ -54,26 +54,22 @@ pub(crate) fn placeholder(name: &str) -> bool {
 }
 
 /// 空串是全榜。None 表示手环明确请求同型号，但无法安全确定范围。
-pub(super) async fn resolve(message: &Message, connected: impl Future<Output = Vec<DeviceInfo>>) -> Option<&str> {
-    let reported = message.device_model.as_str();
-    let scoped = match &message.request {
+pub(super) async fn resolve<'a>(reported: &'a str, request: &Request, addr: &str, connected: impl Future<Output = Vec<DeviceInfo>>) -> Option<&'a str> {
+    let scoped = match request {
         Request::Sync { scores, .. } if !scores.is_empty() => false,
         Request::Board { .. } if !reported.is_empty() => true,
         _ => return Some(""),
     };
     if !placeholder(reported) { return Some(reported); }
-    // 互联事件没有发送方地址，多台同时连接时不能根据排列顺序猜测。
-    let fallback = match connected.await.as_slice() {
-        [only] => connected_model(&only.name),
-        _ => None,
-    };
+    // 设备断开后列表里可能只剩另一台，仍须按事件地址精确匹配。
+    let fallback = connected.await.iter().find(|d| crate::device::same_address(&d.addr, addr)).and_then(|d| connected_model(&d.name));
     fallback.or_else(|| (!scoped).then_some(""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::protocol::{parse, Parsed};
+    use super::super::protocol::{parse, Message, Parsed};
     use futures_util::FutureExt;
     use serde_json::json;
     use std::future::{pending, ready};
@@ -100,30 +96,36 @@ mod tests {
             for label in ["Dev Product", "DEV_product", "AP", "unknown device"] {
                 let msg = request(kind, Some(label));
                 let connected = ready(devices(&["Redmi Watch 6 A1B2"]));
-                assert_eq!(resolve(&msg, connected).now_or_never(), Some(Some("REDMI Watch 6")));
+                assert_eq!(resolve(&msg.device_model, &msg.request, "private-0", connected).now_or_never(), Some(Some("REDMI Watch 6")));
             }
         }
         let sync = request("sync", None);
-        assert_eq!(resolve(&sync, ready(devices(&["小米手环 10 Pro"]))).now_or_never(), Some(Some("Xiaomi Smart Band 10 Pro")));
+        assert_eq!(resolve(&sync.device_model, &sync.request, "private-0", ready(devices(&["小米手环 10 Pro"]))).now_or_never(), Some(Some("Xiaomi Smart Band 10 Pro")));
     }
 
     #[test]
     fn explicit_global_and_valid_models_never_consult_the_host() {
         for kind in ["sync", "board"] {
             let msg = request(kind, Some("Band 9"));
-            assert_eq!(resolve(&msg, pending()).now_or_never(), Some(Some("Band 9")));
+            assert_eq!(resolve(&msg.device_model, &msg.request, "private-0", pending()).now_or_never(), Some(Some("Band 9")));
         }
         let global = request("board", None);
-        assert_eq!(resolve(&global, pending()).now_or_never(), Some(Some("")));
+        assert_eq!(resolve(&global.device_model, &global.request, "private-0", pending()).now_or_never(), Some(Some("")));
     }
 
     #[test]
-    fn ambiguous_or_private_names_cannot_become_public_models_or_false_scoped_results() {
+    fn only_the_sender_can_supply_a_public_model() {
         let sync = request("sync", Some("Dev Product"));
         let board = request("board", Some("Dev Product"));
-        for names in [&[][..], &["Alice 的手环"], &["REDMI Watch 6 Alice"], &["REDMI Watch 6", "Xiaomi Smart Band 10"]] {
-            assert_eq!(resolve(&sync, ready(devices(names))).now_or_never(), Some(Some("")));
-            assert_eq!(resolve(&board, ready(devices(names))).now_or_never(), Some(None));
+        for names in [&[][..], &["Alice 的手环"], &["REDMI Watch 6 Alice"]] {
+            assert_eq!(resolve(&sync.device_model, &sync.request, "private-0", ready(devices(names))).now_or_never(), Some(Some("")));
+            assert_eq!(resolve(&board.device_model, &board.request, "private-0", ready(devices(names))).now_or_never(), Some(None));
         }
+        for msg in [&sync, &board] {
+            let connected = ready(devices(&["REDMI Watch 6", "Xiaomi Smart Band 10"]));
+            assert_eq!(resolve(&msg.device_model, &msg.request, "private-1", connected).now_or_never(), Some(Some("Xiaomi Smart Band 10")));
+        }
+        let other = ready(devices(&["REDMI Watch 6"]));
+        assert_eq!(resolve(&board.device_model, &board.request, "private-1", other).now_or_never(), Some(None));
     }
 }

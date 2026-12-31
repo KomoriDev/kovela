@@ -1,70 +1,169 @@
+import argparse
+import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 
-root = Path(__file__).resolve().parent
-dist = root / "dist"
-target = root / "target" / "wasm32-wasip2" / "release" / "kovela_astrobox.wasm"
-base = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+DIST = ROOT / "dist"
+PREVIEW = DIST / "beta"
+STORE = DIST / "kovela"
+ARCHIVE = "Kovela.abp"
+WASM = "kovela_astrobox.wasm"
+LICENSES = {
+    "astrobox-sdk-LICENSE": ROOT / "vendor/astrobox-plugin-v5/LICENSE",
+    "astrobox-wit-LICENSE": ROOT / "wit/LICENSE",
+    "WASI-LICENSE": ROOT / "wit/WASI-LICENSE",
+}
 
 
-def build():
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--release",
-            "--target",
-            "wasm32-wasip2",
-            "--locked",
-        ],
-        cwd=root,
-        check=True,
-    )
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
 
 
-def pack(folder, archive_name, manifest):
-    """整理出一份 AstroBox 商店可直接抓取的产物目录：manifest.json + entry + icon。
-
-    目录名会写进仓库根目录的 index.txt，别改。`.abp` 也放进来，
-    别人从仓库下载后可以直接在 AstroBox 里本地导入。
-    """
-    payload = dist / folder
-    payload.mkdir(parents=True, exist_ok=True)
-    (payload / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    shutil.copy2(target, payload / manifest["entry"])
-    shutil.copy2(root / manifest["icon"], payload / manifest["icon"])
-    archive_path = payload / archive_name
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in ["manifest.json", manifest["icon"], manifest["entry"]]:
-            archive.write(payload / name, name)
-    print("Built", payload, "and", archive_path)
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-# 旧布局把产物平铺在 dist/ 根目录，改布局后清掉这几个残留，避免误提交。
-# Kovela-local-debug.abp 是本地调试包，不在此列。
-for legacy in (
-    "manifest.json",
-    "kovela_astrobox.wasm",
-    "icon.png",
-    "Kovela.abp",
-    "Kovela-v4.abp",
-):
-    (dist / legacy).unlink(missing_ok=True)
+def validate_sources():
+    sources = read_json(ROOT / "vendor/sources.json")
+    for source in sources.values():
+        for name, expected in source["files"].items():
+            # Git 在 Windows 上可能将工作区换行符转换为 CRLF。
+            contents = (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+            require(hashlib.sha256(contents).hexdigest() == expected,
+                    f"{name} 与固定版本不符：{source['source']}")
 
-# 早前还出过一份 Level 2/3 兼容构建：账号资料与宿主标识都依赖 Level 4，
-# 现在只保留这一份主产物，旧目录整目录清掉，免得残留被误提交或被商店抓到。
-shutil.rmtree(dist / "kovela-v4", ignore_errors=True)
+    manifest = read_json(ROOT / "manifest.json")
+    fields = {
+        "id": "icu.komoridevs.kovela",
+        "name": "Kovela",
+        "api_level": 5,
+        "runtime": "component",
+        "wasi_version": 2,
+        "storage_dirs": True,
+        "entry": WASM,
+        "icon": "icon.png",
+        "web_entry": "index.html",
+        "additional_files": ["index.html", *LICENSES],
+    }
+    for key, value in fields.items():
+        require(manifest.get(key) == value, f"插件清单字段不符：{key}")
+    return manifest
 
-# 唯一产物：Level 4（WASI 3 / api_level 4）。源码也只剩这一条路径。
-build()
-pack(
-    "kovela",
-    "Kovela.abp",
-    base,
-)
+
+class WebEntry(HTMLParser):
+    has_script = False
+    in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        for key, value in attrs:
+            if key in ("src", "srcset", "poster") or (tag == "link" and key == "href"):
+                require(value and value.startswith("data:"), f"网页引用了未内嵌的资源：{tag}.{key}")
+        if tag == "script":
+            self.has_script = True
+        elif tag == "style":
+            self.in_style = True
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self.in_style = False
+
+    def handle_data(self, data):
+        if self.in_style:
+            require(not re.search(r"@import\b|url\(\s*['\"]?(?!data:|#)[^'\"\s]", data, re.I),
+                    "样式表引用了未内嵌的资源")
+
+
+def validate_package(path, manifest):
+    with zipfile.ZipFile(path) as archive:
+        expected = {"manifest.json", WASM, "icon.png", *manifest["additional_files"]}
+        require(sorted(archive.namelist()) == sorted(expected), "安装包文件清单不符")
+        require(json.loads(archive.read("manifest.json")) == manifest, "安装包清单与源码不一致")
+        require(archive.getinfo("index.html").file_size <= 8 * 1024 * 1024, "网页超过 8 MiB")
+        page = WebEntry()
+        page.feed(archive.read("index.html").decode("utf-8"))
+        page.close()
+        require(page.has_script, "网页中没有内嵌脚本")
+        component = archive.read(WASM)
+        require(not re.search(rb"wasi:sockets/[\w-]+@0\.2\.", component),
+                "V5 不支持 WASI 0.2 sockets，请检查是否通过 std::fs 间接引入")
+        require(component.startswith(b"\0asm\x0d\0\x01\0") and
+                b"astrobox:psys-web-v5/backend" in component, "缺少 AstroBox V5 后端组件")
+
+
+def build_preview(manifest):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version=1", "--locked", "--no-deps"], cwd=ROOT))
+    require(metadata["packages"][0]["version"] == manifest["version"],
+            "Cargo.toml 与 manifest.json 版本不一致")
+    pnpm = shutil.which("pnpm")
+    require(pnpm, "未找到 pnpm")
+    subprocess.run([pnpm, "run", "build"], cwd=WEB, check=True)
+    require([p.name for p in (WEB / "dist").iterdir()] == ["index.html"],
+            "网页构建必须只生成一个 index.html")
+    subprocess.run(["cargo", "build", "--locked", "--lib", "--release", "--target", "wasm32-wasip2"],
+                   cwd=ROOT, check=True)
+    target = Path(metadata["target_directory"]) / "wasm32-wasip2/release" / WASM
+
+    DIST.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=DIST) as temp:
+        stage = Path(temp)
+        for source in [ROOT / "manifest.json", ROOT / "icon.png", target, WEB / "dist/index.html"]:
+            shutil.copyfile(source, stage / source.name)
+        for name, source in LICENSES.items():
+            shutil.copyfile(source, stage / name)
+        archive = stage / ARCHIVE
+        subprocess.run([pnpm, "exec", "astrobox-pack", "pack", stage, "--out", archive],
+                       cwd=WEB, check=True)
+        validate_package(archive, manifest)
+        # 商店按原始文件逐个下载，确保与 CLI 规范化过的包内清单完全一致。
+        with zipfile.ZipFile(archive) as package:
+            package.extract("manifest.json", stage)
+        PREVIEW.mkdir(exist_ok=True)
+        for file in stage.iterdir():
+            file.replace(PREVIEW / file.name)
+    print("已生成预览包：", PREVIEW / ARCHIVE)
+
+
+def stable_version(version):
+    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version),
+            "只允许发布正式版本")
+    return tuple(map(int, version.split(".")))
+
+
+def publish_store(manifest, version):
+    # 发布仅提升本次工作流已验证的归档，不在有写权限的任务中重新安装依赖或构建。
+    require(os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+            os.getenv("GITHUB_REF") == "refs/heads/main", "只能在 main 上手动发布")
+    require(version == manifest["version"], "确认版本与插件版本不一致")
+    current = read_json(STORE / "manifest.json")
+    require(stable_version(version) > stable_version(current["version"]), "发布版本必须高于商店版本")
+    index = (ROOT.parents[1] / "index.txt").read_text(encoding="utf-8").splitlines()
+    require("plugins/astrobox/dist/kovela" in index, "插件源索引缺少正式目录")
+    archive = PREVIEW / ARCHIVE
+    validate_package(archive, manifest)
+    with zipfile.ZipFile(archive) as package:
+        package.extractall(STORE)
+    shutil.copyfile(archive, STORE / ARCHIVE)
+    print("已准备正式插件源：", STORE)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--publish-store", metavar="VERSION", help="仅限主分支手动发布正式版")
+    args = parser.parse_args()
+    source_manifest = validate_sources()
+    if args.publish_store is None:
+        build_preview(source_manifest)
+    else:
+        publish_store(source_manifest, args.publish_store)

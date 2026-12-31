@@ -88,6 +88,10 @@ pub struct CurrentPlayer {
     #[serde(flatten)]
     pub player: Player,
     pub hidden: bool,
+    #[serde(default, rename = "badgeLinked")]
+    pub badge_linked: bool,
+    #[serde(default, rename = "badgeHidden")]
+    pub badge_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -97,6 +101,12 @@ pub struct Session {
     pub expires_at: u64,
     pub player: Player,
     pub can_manage: bool,
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub badge_linked: bool,
+    #[serde(default)]
+    pub badge_hidden: bool,
     pub hidden: bool,
 }
 
@@ -304,16 +314,41 @@ async fn empty_call(verb: Verb, base: &str, path: &str, token: Option<&str>, bod
     if (200..300).contains(&status) { Ok(()) } else { Err(parse_error(status, &bytes)) }
 }
 
-pub(super) async fn current_player(token: &str) -> Result<CurrentPlayer, ApiError> {
-    json_call(Verb::Get, super::store::OFFICIAL_SERVER, "/players/me", Some(token), None).await
+pub(super) async fn current_player(token: &str, binding: &super::badge::Binding) -> Result<CurrentPlayer, ApiError> {
+    let mut body = json!({});
+    binding.include(super::store::OFFICIAL_SERVER, &mut body);
+    let (verb, body) = if body.get("afdianUserId").is_some() { (Verb::Patch, Some(body)) } else { (Verb::Get, None) };
+    json_call(verb, super::store::OFFICIAL_SERVER, "/players/me", Some(token), body).await
 }
 
-pub(super) async fn update_badge(token: &str, order: Option<String>) -> Result<CurrentPlayer, ApiError> {
-    let (verb, body) = match order {
-        Some(order) => (Verb::Put, Some(json!({ "orderNo": order }))),
-        None => (Verb::Delete, None),
-    };
-    json_call(verb, super::store::OFFICIAL_SERVER, "/players/me/badge", Some(token), body).await
+pub(super) async fn set_badge_hidden(token: &str, hidden: bool) -> Result<CurrentPlayer, ApiError> {
+    json_call(Verb::Patch, super::store::OFFICIAL_SERVER, "/players/me", Some(token), Some(json!({ "badgeHidden": hidden }))).await
+}
+
+#[derive(Deserialize)]
+pub struct Receipt {
+    pub results: Vec<ScoreResult>,
+    #[serde(default, deserialize_with = "super::badge::deserialize")]
+    pub badge: Option<u8>,
+}
+
+const PAIRING: &str = "/players/me/pairing";
+
+pub(super) async fn pairing_code(token: &str) -> Result<String, ApiError> {
+    #[derive(Deserialize)]
+    struct Pairing { code: String }
+    let reply: Pairing = json_call(Verb::Post, super::store::OFFICIAL_SERVER, PAIRING,
+        Some(token), Some(json!({}))).await?;
+    Ok(reply.code)
+}
+
+pub(super) async fn authorize_device(token: &str, profile: &Profile, key: &str, code: Option<&str>) -> Result<(), ApiError> {
+    let mut body = json!({"source":profile.source, "id":profile.id, "ownerKey":key});
+    let verb = if let Some(code) = code {
+        body["code"] = json!(code);
+        Verb::Put
+    } else { Verb::Delete };
+    empty_call(verb, super::store::OFFICIAL_SERVER, PAIRING, Some(token), Some(body)).await
 }
 
 /// 数据去哪里：远程服务，或插件里的本地排行榜。
@@ -341,11 +376,11 @@ impl Backend {
                 }
                 Ok(json_call::<Games>(Verb::Get, base, &path, None, None).await?.games)
             }
-            Backend::Local(dev) => Ok(local::with(dev, false, |db| db.games(packages))),
+            Backend::Local(dev) => local::with(dev, false, |db| Ok(db.games(packages))),
         }
     }
 
-    pub async fn session(&self, profile: &Profile, share_avatar: bool, remove_avatar: bool) -> Result<Session, ApiError> {
+    pub(super) async fn session(&self, profile: &Profile, binding: &super::badge::Binding, share_avatar: bool, remove_avatar: bool) -> Result<Session, ApiError> {
         match self {
             Backend::Remote(base) => {
                 let owner = super::store::owner_key(base, &profile.source, &profile.id)
@@ -356,6 +391,7 @@ impl Backend {
                 let mut body = json!({"ownerKey": owner, "terminalId": terminal, "profile": {
                     "id": profile.id, "source": profile.source, "name": profile.name
                 }});
+                binding.include(base, &mut body["profile"]);
                 if remove_avatar {
                     body["profile"]["avatarJpeg"] = Value::Null;
                 } else if let Some(url) = profile.avatar.as_deref().filter(|_| share_avatar) {
@@ -384,23 +420,20 @@ impl Backend {
             Backend::Local(dev) => {
                 let mut local_profile = profile.clone();
                 if !share_avatar { local_profile.avatar = None; }
-                Ok(local::with(dev, true, |db| db.session(&local_profile)))
+                local::with(dev, true, |db| Ok(db.session(&local_profile)))
             }
         }
     }
 
-    pub async fn submit(&self, token: &str, game: &str, scores: &[Submission]) -> Result<Vec<ScoreResult>, ApiError> {
+    pub async fn submit(&self, token: &str, game: &str, scores: &[Submission]) -> Result<Receipt, ApiError> {
         match self {
             Backend::Remote(base) => {
-                #[derive(Deserialize)]
-                struct Results {
-                    results: Vec<ScoreResult>,
-                }
                 let path = format!("/games/{}/scores:batch", encode_component(game));
                 let body = json!({ "scores": scores });
-                Ok(json_call::<Results>(Verb::Post, base, &path, Some(token), Some(body)).await?.results)
+                json_call(Verb::Post, base, &path, Some(token), Some(body)).await
             }
-            Backend::Local(dev) => local::with(dev, true, |db| db.submit(token, game, scores, super::now_ms())),
+            Backend::Local(dev) => local::with(dev, true, |db| db.submit(token, game, scores, super::now_ms()))
+                .map(|results| Receipt { results, badge: None }),
         }
     }
 
@@ -495,7 +528,7 @@ impl Backend {
             Backend::Local(dev) => local::with(dev, true, |db| db.set_hidden(&saved.token, hidden))?,
         }
         // 本地模式及自定义服务不要求 PATCH 返回玩家资料。
-        Ok(CurrentPlayer { player: saved.player.clone(), hidden })
+        Ok(CurrentPlayer { player: saved.player.clone(), hidden, badge_linked: false, badge_hidden: false })
     }
 
     pub async fn verify_key(&self, token: &str, profile: &Profile, key: &str) -> Result<(), ApiError> {

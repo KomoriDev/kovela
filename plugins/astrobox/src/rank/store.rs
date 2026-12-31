@@ -1,18 +1,22 @@
 //! 插件设置与本地排行榜的持久化。
 //!
-//! 插件只能读写自己目录下的文件。宿主把插件目录映射到哪个路径没有文档，
-//! 这里依次尝试相对路径与根路径，记住第一个能写的；都写不了就只在内存里保存。
+//! 只用宿主挂载的 /data。写入以改名提交，已有 V5 数据始终使用当前文件组。
 
-use super::api::Player;
+use super::{api::Player, local::LocalDb, protocol, valid_server};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::cell::Cell;
 use sha2::{Digest, Sha256};
+use super::files;
+use std::{collections::BTreeSet, path::Path};
 
 // 订单核验限生产环境，不能随开发版的 KOVELA_ORIGIN 或用户填写的地址改变。
 pub const OFFICIAL_SERVER: &str = "https://kovela.komoridevs.icu/api/kovela-rank/v1";
 fn default_server() -> String { format!("{}/api/kovela-rank/v1", crate::server_origin().trim_end_matches('/')) }
-pub const SETTINGS_FILE: &str = "kovela-rank-settings.json";
-pub const LOCAL_DB_FILE: &str = "kovela-rank-local.json";
+const DATA: &str = "/data";
+const SEED: &str = "kovela-rank-owner.json";
+const GENERATION: &str = "kovela-rank-generation.json";
+const INVALID: &str = "排行榜存储数据损坏，已停止读写。请保留插件数据并联系开发者。";
+const READ_ERROR: &str = "无法读取排行榜数据，请检查 AstroBox 存储权限和版本";
+const WRITE_ERROR: &str = "无法保存排行榜数据，请检查存储权限和剩余空间";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -22,13 +26,15 @@ pub struct SavedSession {
     pub account: String,
     #[serde(default)]
     pub can_manage: bool,
+    #[serde(default)]
+    pub paired: bool,
     pub token: String,
     pub expires_at: u64,
     pub player: Player,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     /// 服务地址，`local` 表示本地排行榜。
     pub server: String,
@@ -50,12 +56,25 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let mut games = BTreeSet::new();
+        if self.server.len() > 2048 || self.server.trim() != self.server || !valid_server(&self.server)
+            || self.server.chars().any(char::is_control) || self.server.contains('\\')
+            || (!self.is_local() && url::Url::parse(&self.server).is_err())
+            || self.dev_games.len() > 64
+            || self.dev_games.iter().any(|id| !protocol::is_package(id) || !games.insert(id))
+        {
+            return Err("排行榜服务地址或调试包名无效".into());
+        }
+        Ok(())
+    }
+
     /// A different AstroBox account must opt in before any score or avatar is sent.
     pub fn accept_account(&mut self, source: &str, id: &str) -> bool {
         if !self.consent { return false; }
         let current = account_key(source, id);
         let previous = self.consent_account.as_deref().or_else(|| self.session.as_ref().map(|s| s.account.as_str()));
-        if previous.is_some_and(|key| key != current && key != format!("{source}:{id}")) {
+        if source.is_empty() || id.is_empty() || previous.is_some_and(|key| key != current) {
             self.consent = false;
             self.share_avatar = false;
             self.hidden = false;
@@ -72,53 +91,84 @@ impl Settings {
     }
 }
 
-thread_local! {
-    /// 0 = 还没试过，1 = 相对路径，2 = 根路径，3 = 都不能写
-    static ROOT: Cell<u8> = const { Cell::new(0) };
-}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Generation { A, B }
 
-fn candidates(name: &str) -> [String; 2] {
-    [name.to_string(), format!("/{name}")]
-}
-
-pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
-    for path in candidates(name) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str(&text) {
-                return value;
-            }
+impl Generation {
+    fn files(self) -> (&'static str, &'static str) {
+        match self {
+            Self::A => ("kovela-rank-settings.json", "kovela-rank-local.json"),
+            Self::B => ("kovela-rank-settings-b.json", "kovela-rank-local-b.json"),
         }
     }
-    T::default()
 }
 
-/// 写入文件。返回是否真的落盘了。
-pub fn save<T: Serialize>(name: &str, value: &T) -> bool {
-    let Ok(text) = serde_json::to_string(value) else { return false };
-    let paths = candidates(name);
-    let chosen = ROOT.with(Cell::get);
-    match chosen {
-        1 | 2 => {
-            let path = &paths[(chosen - 1) as usize];
-            // 先写临时文件再改名，写到一半被杀不会留下半个 JSON。
-            let temp = format!("{path}.tmp");
-            if std::fs::write(&temp, &text).is_ok() && std::fs::rename(&temp, path).is_ok() {
-                return true;
-            }
-            std::fs::write(path, &text).is_ok()
+struct Store<'a>(&'a Path);
+
+impl Store<'_> {
+    fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
+        let bytes = files::read(self.0, name).map_err(|_| READ_ERROR)?;
+        bytes.map(|data| serde_json::from_slice(&data).map_err(|_| INVALID.into())).transpose()
+    }
+
+    fn write(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
+        let data = serde_json::to_vec(value).map_err(|_| WRITE_ERROR)?;
+        files::write(self.0, name, &data).map_err(|_| WRITE_ERROR.into())
+    }
+
+    fn generation(&self) -> Result<Generation, String> {
+        Ok(self.read(GENERATION)?.unwrap_or(Generation::A))
+    }
+
+    fn settings(&self) -> Result<Settings, String> {
+        let generation = self.read::<Generation>(GENERATION)?;
+        let mut settings = match self.read::<Settings>(generation.unwrap_or(Generation::A).files().0)? {
+            Some(settings) => settings,
+            None if generation.is_none() => return Ok(Settings::default()),
+            None => return Err(INVALID.into()),
+        };
+        settings.validate()?;
+        // A click awaiting an account lookup may have been interrupted. Never bind
+        // this unfinished authorization to whoever signs in after a restart.
+        if !settings.consent || settings.consent_account.is_none() {
+            settings.consent = false;
+            settings.consent_account = None;
+            settings.share_avatar = false;
+            settings.hidden = false;
+            settings.session = None;
+        } else if settings.session.as_ref().is_some_and(|s| {
+            s.server != settings.server || Some(&s.account) != settings.consent_account.as_ref() || s.token.is_empty()
+        }) {
+            return Err(INVALID.into());
         }
-        3 => false,
-        _ => {
-            for (index, path) in paths.iter().enumerate() {
-                if std::fs::write(path, &text).is_ok() {
-                    ROOT.with(|root| root.set(index as u8 + 1));
-                    return true;
-                }
-            }
-            ROOT.with(|root| root.set(3));
-            false
+        Ok(settings)
+    }
+
+    fn local(&self) -> Result<LocalDb, String> {
+        let generation = self.read::<Generation>(GENERATION)?;
+        match self.read::<LocalDb>(generation.unwrap_or(Generation::A).files().1)? {
+            Some(db) => { db.validate()?; Ok(db) }
+            None if generation.is_none() => Ok(LocalDb::default()),
+            None => Err(INVALID.into()),
         }
     }
+}
+
+fn data() -> Store<'static> { Store(Path::new(DATA)) }
+
+pub fn load_settings() -> Result<Settings, String> { data().settings() }
+
+pub fn save_settings(settings: &Settings) -> bool {
+    let store = data();
+    settings.validate().is_ok() && store.generation().is_ok_and(|g| store.write(g.files().0, settings).is_ok())
+}
+
+pub(super) fn load_local() -> Result<LocalDb, String> { data().local() }
+
+pub(super) fn save_local(db: &LocalDb) -> Result<(), String> {
+    let store = data();
+    store.write(store.generation()?.files().1, db)
 }
 
 // A per-install seed never leaves the plugin. Switching servers must not expose
@@ -130,19 +180,11 @@ fn derive_key(seed: &[u8;32], server: &str, source: &str, id: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn seed() -> Option<[u8; 32]> {
-    const FILE: &str = "kovela-rank-owner.json";
-    let seed = match load::<Option<[u8;32]>>(FILE) {
-        Some(seed) => seed,
-        None => {
-            // A broken seed file is not a first installation. Never overwrite it.
-            if candidates(FILE).iter().any(|path| std::fs::metadata(path).is_ok()) { return None; }
-            let mut seed = [0u8;32];
-            getrandom::fill(&mut seed).ok()?;
-            if !save(FILE, &seed) { return None; }
-            seed
-        }
-    };
+fn seed(store: &Store<'_>) -> Option<[u8; 32]> {
+    if let Some(seed) = store.read::<[u8; 32]>(SEED).ok()? { return Some(seed); }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).ok()?;
+    store.write(SEED, &seed).ok()?;
     Some(seed)
 }
 
@@ -156,7 +198,7 @@ pub fn terminal_id(host: Option<&str>, server: &str, source: &str, id: &str) -> 
     hash.update(b"kovela-rank/terminal/v1");
     match host {
         Some(value) => hash.update(value.as_bytes()),
-        None => hash.update(seed()?),
+        None => hash.update(seed(&data())?),
     }
     hash.update(serde_json::to_vec(&(server, source, id)).unwrap());
     Some(format!("{:x}", hash.finalize()))
@@ -166,29 +208,91 @@ pub fn scope(server: &str, source: &str, id: &str) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(&(server, source, id)).unwrap()))
 }
 
+pub(super) fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn restored(store: &Store<'_>, file: &str) -> Result<Option<String>, String> {
+    let key = store.read::<String>(file)?;
+    if key.as_ref().is_some_and(|s| !valid_key(s)) { return Err(INVALID.into()); }
+    Ok(key)
+}
+
 pub fn save_restored_key(scope: &str, key: &str) -> bool {
-    save(&format!("kovela-rank-management-{scope}.json"), &key)
+    if !valid_key(scope) || !valid_key(key) { return false; }
+    let file = format!("kovela-rank-management-{scope}.json");
+    let store = data();
+    restored(&store, &file).is_ok() && store.write(&file, &key).is_ok()
 }
 
 pub fn owner_key(server: &str, source: &str, id: &str) -> Option<String> {
     let file = format!("kovela-rank-management-{}.json", scope(server, source, id));
-    if let Some(key) = load::<Option<String>>(&file) {
-        return (key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(key);
-    }
-    Some(derive_key(&seed()?, server, source, id))
+    let store = data();
+    if let Some(key) = restored(&store, &file).ok()? { return Some(key); }
+    Some(derive_key(&seed(&store)?, server, source, id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn old_settings_files_get_defaults() {
-        let settings: Settings = serde_json::from_str(r#"{"consent":true}"#).unwrap();
-        assert!(settings.consent);
-        assert_eq!(settings.server, default_server());
-        assert!(!settings.share_avatar);
-        assert!(!settings.is_local());
+    fn partial_json_cannot_grant_consent() {
+        assert!(serde_json::from_str::<Settings>(r#"{"consent":true}"#).is_err());
+    }
+
+    fn with_store(test: impl FnOnce(&Store<'_>)) {
+        let root = std::env::temp_dir().join(format!("kovela-store-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        test(&Store(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_identity_does_not_become_a_new_install() {
+        with_store(|store| {
+            for bytes in ["null", "[42]", "{", "\"bad\""] {
+                fs::write(store.0.join(SEED), bytes).unwrap();
+                assert!(seed(store).is_none());
+                assert!(restored(store, SEED).is_err());
+                assert_eq!(fs::read_to_string(store.0.join(SEED)).unwrap(), bytes);
+            }
+            assert!(Store(&store.0.join("missing")).settings().is_err());
+        });
+    }
+
+    #[test]
+    fn existing_v5_local_progress_survives_restart_and_failed_writes() {
+        with_store(|store| {
+            fs::write(store.0.join(GENERATION), r#""b""#).unwrap();
+            let (settings, scores) = store.generation().unwrap().files();
+            store.write(settings, &Settings { server: "local".into(), ..Default::default() }).unwrap();
+            let mut db = LocalDb::default();
+            let profile = super::super::api::Profile { id: "1".into(), name: "测试".into(), username: None,
+                source: "host".into(), avatar: None };
+            let token = db.session(&profile).token;
+            let progress = serde_json::json!({"level": 7});
+            db.put_progress(&token, "test.game", 0, &progress, 1).unwrap();
+            store.write(scores, &db).unwrap();
+            fs::create_dir(store.0.join(scores).with_extension("json.tmp")).unwrap();
+            assert!(store.write(scores, &LocalDb::default()).is_err());
+            assert!(store.settings().unwrap().is_local());
+            assert_eq!(store.local().unwrap().get_progress(&token, "test.game").unwrap().data, Some(progress));
+            fs::remove_file(store.0.join(scores)).unwrap();
+            assert!(store.local().is_err());
+        });
+    }
+
+    #[test]
+    fn unfinished_consent_cannot_be_claimed_after_restart() {
+        with_store(|store| {
+            let settings = Settings { server: "local".into(), consent: true, share_avatar: true, ..Default::default() };
+            store.write(Generation::A.files().0, &settings).unwrap();
+            let mut restored = store.settings().unwrap();
+            assert!(!restored.accept_account("host", "another-account"));
+            assert!(!restored.share_avatar);
+        });
     }
 
     #[test]

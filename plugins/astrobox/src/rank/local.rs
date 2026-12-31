@@ -1,30 +1,41 @@
 //! 本地排行榜：服务地址填 `local` 时使用。
 //!
-//! 数据只存在这台手机的插件目录里，没有头像缩略图，也没有任何反作弊。
+//! 数据只存在宿主管理的 /data 里，没有头像缩略图，也没有任何反作弊。
 //! 它的用途是让开发者在服务端还没部署时，就能在真机上跑通「手环提交 →
 //! 插件上传 → 手环看榜」的整条链路。行为尽量与 rank-docs/api.md 一致：
 //! 榜单在第一次提交时自动创建（分数越大越好、取最好成绩）。
 
 use super::api::{ApiError, Avatar, Board, Entry, Game, Leaderboard, Mine, Player, Profile, Progress, PutProgress, ScoreResult, Session, Submission};
+use super::{protocol, store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 thread_local! {
     static DB: RefCell<Option<LocalDb>> = const { RefCell::new(None) };
 }
 
 /// 在本地排行榜上做一次同步操作。第一次使用时从文件加载；`mutate` 为真时操作完写回文件。
-pub fn with<R>(dev_games: &[String], mutate: bool, f: impl FnOnce(&mut LocalDb) -> R) -> R {
+pub fn with<R>(dev_games: &[String], mutate: bool, f: impl FnOnce(&mut LocalDb) -> Result<R, ApiError>) -> Result<R, ApiError> {
+    let storage_error = |msg: String| ApiError::new(500, "INTERNAL", &msg);
     DB.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let db = slot.get_or_insert_with(|| super::store::load(super::store::LOCAL_DB_FILE));
-        db.dev_games = dev_games.to_vec();
+        let db = match slot.as_mut() {
+            Some(db) => db,
+            None => slot.insert(store::load_local().map_err(storage_error)?),
+        };
+        if db.dev_games != dev_games { db.dev_games = dev_games.to_vec(); }
         let result = f(db);
         if mutate {
-            super::store::save(super::store::LOCAL_DB_FILE, &*db);
+            // Never acknowledge an uncommitted score or deduplicate against it on retry.
+            if result.is_err() {
+                *slot = None;
+            } else if let Err(error) = store::save_local(db) {
+                *slot = None;
+                return Err(storage_error(error));
+            }
         }
         result
     })
@@ -37,6 +48,7 @@ const DAY_MS: u64 = 86_400_000;
 const OFFSET_MS: u64 = 8 * 3_600_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Record {
     value: Number,
     at: u64,
@@ -60,6 +72,7 @@ struct Slot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalPlayer {
     id: String,
     key: String,
@@ -70,6 +83,7 @@ struct LocalPlayer {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalGame {
     boards: Vec<Board>,
     /// 榜单 → 玩家 → 成绩
@@ -78,6 +92,7 @@ struct LocalGame {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalDb {
     players: Vec<LocalPlayer>,
     games: BTreeMap<String, LocalGame>,
@@ -139,6 +154,52 @@ impl Slot {
 }
 
 impl LocalDb {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for player in &self.players {
+            let number = player.id.strip_prefix("local-").and_then(|n| n.parse::<u64>().ok());
+            if !number.is_some_and(|n| n > 0 && n <= self.next_player && player.id == format!("local-{n}"))
+                || !store::valid_key(&player.key) || !ids.insert(&player.id) || !keys.insert(&player.key)
+                || player.name.chars().count() > 16
+            {
+                return Err("本地玩家身份无效或重复".into());
+            }
+        }
+        if self.next_player == u64::MAX { return Err("本地玩家序号无效".into()); }
+        for (package, game) in &self.games {
+            let mut boards = BTreeSet::new();
+            if !protocol::is_package(package)
+                || game.boards.iter().any(|b| {
+                    !protocol::is_board_id(&b.id) || !boards.insert(&b.id)
+                        || !matches!(b.order.as_str(), "asc" | "desc")
+                        || !matches!(b.aggregate.as_str(), "best" | "sum" | "latest")
+                        || !matches!(b.format.as_str(), "integer" | "decimal" | "duration_ms")
+                        || b.periods.is_empty() || b.periods.iter().any(|p| !matches!(p.as_str(), "all" | "week" | "day"))
+                })
+                || game.scores.iter().any(|(board, players)| {
+                    !boards.contains(board) || players.keys().any(|id| !ids.contains(id))
+                })
+                || game.progress.iter().any(|(id, progress)| {
+                    !ids.contains(id) || progress.rev == 0 || progress.rev == u64::MAX
+                        || !progress.data.as_ref().is_some_and(|data| data.is_object() && data.to_string().len() <= 2048)
+                })
+            {
+                return Err("本地榜单或进度数据无效".into());
+            }
+        }
+        for (id, seen) in &self.seen {
+            let mut clients = BTreeSet::new();
+            if !ids.contains(id) || seen.len() > MAX_SEEN || seen.iter().any(|(cid, result)| {
+                cid != &result.client_id || !protocol::is_client_id(cid) || !clients.insert(cid)
+                    || !matches!(result.status.as_str(), "accepted" | "rejected")
+            }) {
+                return Err("本地同步记录无效".into());
+            }
+        }
+        Ok(())
+    }
+
     fn player_of(&self, token: &str) -> Result<&LocalPlayer, ApiError> {
         let id = token.strip_prefix(TOKEN_PREFIX).unwrap_or("");
         self.players
@@ -151,7 +212,7 @@ impl LocalDb {
         Player {
             id: player.id.clone(),
             name: player.name.clone(),
-            // 本地模式没有缩略图：hash 留空，插件界面直接用账号头像地址。
+            // 本地模式没有缩略图：hash 留空，账号头像由插件后端读取。
             avatar: player.avatar.clone().map(|url| Avatar { hash: String::new(), url }),
             badge: None,
         }
@@ -173,7 +234,8 @@ impl LocalDb {
     }
 
     pub fn session(&mut self, profile: &Profile) -> Session {
-        let key = format!("{}:{}", profile.source, profile.id);
+        // Store only an unambiguous, local-only pseudonym, not the host account id.
+        let key = store::scope("local", &profile.source, &profile.id);
         let index = match self.players.iter().position(|player| player.key == key) {
             Some(index) => index,
             None => {
@@ -194,6 +256,9 @@ impl LocalDb {
         Session {
             token: format!("{TOKEN_PREFIX}{}", player.id),
             can_manage: true,
+            paired: false,
+            badge_linked: false,
+            badge_hidden: false,
             hidden: player.hidden,
             expires_at: u64::MAX / 2,
             player: Self::public(player),
@@ -500,6 +565,19 @@ mod tests {
         let text = serde_json::to_string(&db).unwrap();
         let restored: LocalDb = serde_json::from_str(&text).unwrap();
         assert_eq!(restored.entries(None, GAME, "classic", "all", 10, false, "", NOW).unwrap().entries[0].value, Number::from(7));
+    }
+
+    #[test]
+    fn rejects_mixed_players_and_orphaned_progress() {
+        let mut db = db();
+        let token = db.session(&profile("1", "Alice")).token;
+        db.session(&profile("2", "Bob"));
+        db.put_progress(&token, GAME, 0, &json!({"level":1}), 1).unwrap();
+        db.validate().unwrap();
+        db.players[1].key = db.players[0].key.clone();
+        assert!(db.validate().is_err());
+        db.players.remove(0);
+        assert!(db.validate().is_err());
     }
 
     #[test]

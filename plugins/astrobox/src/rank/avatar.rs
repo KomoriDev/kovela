@@ -2,7 +2,7 @@
 use super::net::{self, Verb};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 use image::{ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use std::{io::Cursor, time::Duration};
 use url::{Host, Url};
@@ -45,7 +45,14 @@ pub(super) async fn fetch(raw: &str) -> Option<String> {
     thumbnail(&result.body)
 }
 
-// AstroBox 的 Image 读取 content。缩略图走插件网络层，不依赖 WebView 访问外链。
+// 本地榜只存头像地址。用摘要作网页缓存键，不把原始地址或其中的签名交给网页。
+pub(super) fn key(local: bool, avatar: &super::api::Avatar) -> Option<Cow<'_, str>> {
+    if local {
+        Some(Cow::Owned(format!("{:x}", Sha256::digest(avatar.url.as_bytes()))))
+    } else {
+        is_portrait(&avatar.hash).then_some(Cow::Borrowed(&avatar.hash))
+    }
+}
 #[derive(Default)]
 pub(super) struct Portraits(BTreeMap<String, String>);
 
@@ -57,27 +64,36 @@ impl Portraits {
     pub fn clear(&mut self) { self.0.clear(); }
 
     pub fn insert(&mut self, hash: &str, jpeg: &[u8]) -> bool {
-        if jpeg.len() > 10 * 1024 || !jpeg.starts_with(&[0xff, 0xd8, 0xff])
-            || format!("{:x}", Sha256::digest(jpeg)) != hash {
-            return false;
-        }
-        if self.0.len() >= 96 && !self.0.contains_key(hash) {
-            self.0.pop_first();
-        }
-        self.0.insert(hash.into(), format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)));
+        let Some(encoded) = verified(hash, jpeg) else { return false };
+        self.cache(hash, &encoded);
         true
     }
+
+    pub fn cache(&mut self, hash: &str, encoded: &str) {
+        if self.0.len() >= 96 && !self.0.contains_key(hash) { self.0.pop_first(); }
+        self.0.insert(hash.into(), format!("data:image/jpeg;base64,{encoded}"));
+    }
+}
+
+fn verified(hash: &str, jpeg: &[u8]) -> Option<String> {
+    if jpeg.len() > 10 * 1024 || !jpeg.starts_with(&[0xff, 0xd8, 0xff])
+        || format!("{:x}", Sha256::digest(jpeg)) != hash {
+        return None;
+    }
+    Some(STANDARD.encode(jpeg))
 }
 
 pub(super) fn is_portrait(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(super) async fn download(base: &str, hash: &str) -> Option<Vec<u8>> {
+pub(super) async fn download(base: &str, hash: &str, local_url: Option<&str>) -> Option<String> {
+    if let Some(url) = local_url { return fetch(url).await; }
     if !is_portrait(hash) { return None; }
     let path = format!("/avatars/{hash}.jpg");
     let result = net::send(Verb::Get, base, &path, &[], None, Duration::from_secs(5)).await.ok()?;
-    (result.status == 200).then_some(result.body)
+    if result.status != 200 { return None; }
+    verified(hash, &result.body)
 }
 
 #[cfg(test)]
