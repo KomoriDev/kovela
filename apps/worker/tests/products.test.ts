@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { getPlatformProxy } from "wrangler";
 import { createWorker, type Env } from "../src/index";
-import type { AfdianOrder } from "@kovela/afdian";
+import AfdianService, { type AfdianOrder } from "@kovela/afdian";
+import { Context } from "cordis";
+import { IMPORT_DAILY_LIMIT, importStep, scheduleImport, startImport, storeOrders } from "../src/afdian-sync";
 import type { ProductConfig } from "@kovela/protocol";
 import { verifyLicense } from "@kovela/license";
 import { signLicense } from "@kovela/license/signing";
@@ -1044,6 +1046,126 @@ test('verified membership webhooks update the badge immediately without issuing 
   }
 });
 
+test('idle scheduling and import steps have bounded reads even across sparse history', async t => {
+  const { db } = await fixture(t);
+  await migrateAll(db);
+  await db.batch([
+    db.prepare(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+      INSERT INTO purchases(order_no,buyer_id,plan_id,payment_status,amount_cents,updated_at)
+      SELECT printf('%016d',n),?,CASE WHEN n=1000 THEN ? ELSE ? END,2,500,1 FROM seq`).bind(buyer,'d'.repeat(32),plan),
+    db.prepare(`INSERT INTO afdian_orders(order_no,buyer_id,plan_id,payment_status,amount_cents,created_at,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type)
+      SELECT order_no,buyer_id,?,2,500,1,'','','',0,'[]','[]',1,1 FROM purchases`).bind(plan),
+  ]);
+  let reads = 0;
+  const measure = (stmt: D1PreparedStatement) => {
+    async function all() {
+      const result = await stmt.all<Record<string,unknown>>();
+      reads += result.meta.rows_read;
+      return result;
+    }
+    return {
+      stmt, all, run: all,
+      bind: (...values: unknown[]) => measure(stmt.bind(...values)),
+      async first(column?: string) {
+        const row = (await all()).results[0];
+        return (column ? row?.[column] : row) ?? null;
+      },
+    };
+  };
+  const measured = {
+    prepare: (sql: string) => measure(db.prepare(sql)),
+    async batch(items: {stmt: D1PreparedStatement}[]) {
+      const result = await db.batch(items.map(item => item.stmt));
+      for (const row of result) reads += row.meta.rows_read;
+      return result;
+    },
+  } as unknown as D1Database;
+  const ctx = new Context();
+  t.after(() => ctx.stop());
+  const queried: string[] = [];
+  const api = new AfdianService(ctx, {
+    userId: buyer, token: 'provider-token', fetch: async (_, init) => {
+      const { plan_id } = JSON.parse(JSON.parse(String(init?.body)).params);
+      queried.push(plan_id);
+      return Response.json({ec:200,data:{plan:{plan_id}}});
+    },
+  });
+  await scheduleImport(measured);
+  assert.ok(reads < 50, `scheduling read ${reads} rows`);
+  t.diagnostic(`Scheduling with 1000 paid purchases and 1000 mirror rows: ${reads} rows read`);
+  const first = { ...orders[orderNo], out_trade_no: '0000000000000001', product_type: 1, create_time: 1 };
+  reads = 0;
+  await storeOrders(measured,[first],() => []);
+  assert.ok(reads < 50, `one order read ${reads} rows`);
+  t.diagnostic(`One recent order: ${reads} rows read`);
+  await db.prepare('UPDATE afdian_orders SET synced_at=1 WHERE order_no=?').bind(first.out_trade_no).run();
+  await storeOrders(measured,[first],() => []);
+  assert.equal(await db.prepare('SELECT synced_at FROM afdian_orders WHERE order_no=?').bind(first.out_trade_no).first('synced_at'),1);
+  for (const kind of ['missing', 'plans']) {
+    if (kind === 'plans') await startImport(measured, kind);
+    let state, peak = 0;
+    for (let step=0; step<32; step++) {
+      reads = 0;
+      await importStep(measured,api,products,() => []);
+      assert.ok(reads < 800, `${kind} step ${step} read ${reads} rows`);
+      peak = Math.max(peak, reads);
+      state = await db.prepare('SELECT state FROM afdian_tasks WHERE kind=?').bind(kind).first('state');
+      if (state !== 'running') break;
+    }
+    assert.equal(state, 'done');
+    t.diagnostic(`${kind}: at most ${peak} rows read per step`);
+  }
+  assert.deepEqual(queried,[plan,'d'.repeat(32)]);
+  // A pre-upgrade paused plan task stored only its last completed plan ID.
+  await db.prepare(`UPDATE afdian_tasks SET state='paused',cursor=?,processed=1,skipped=0 WHERE kind='plans'`).bind(plan).run();
+  await startImport(db,'plans',true);
+  for (let i=0; i<10; i++) await importStep(db,api,products,() => []);
+  assert.deepEqual(queried,[plan,'d'.repeat(32),'d'.repeat(32)]);
+  assert.deepEqual(await db.prepare(`SELECT state,processed,skipped FROM afdian_tasks WHERE kind='plans'`).first(),
+    {state:'done',processed:2,skipped:1});
+});
+
+test('import protections share the daily allowance across jobs and resume from the same page', async t => {
+  const { db } = await fixture(t);
+  await migrateAll(db);
+  const pages: number[] = [];
+  const ctx = new Context();
+  t.after(() => ctx.stop());
+  const api = new AfdianService(ctx, {
+    userId: buyer, token: 'provider-token', fetch: async (_, init) => {
+      const { page } = JSON.parse(JSON.parse(String(init?.body)).params);
+      pages.push(page);
+      return Response.json({ec:200,data:{list:[orders[page===1 ? orderNo : bundleNo]],total_page:2}});
+    },
+  });
+  const step = (guard?: () => Promise<boolean>) => importStep(db,api,products,() => [],guard);
+  let checks = 0;
+  const stop = async () => { checks++; return false; };
+  await step(stop);
+  assert.equal(checks,0);
+  await startImport(db,'all');
+  await db.prepare(`UPDATE afdian_tasks SET budget_day=unixepoch()/86400,budget_used=? WHERE kind='missing'`)
+    .bind(IMPORT_DAILY_LIMIT-1).run();
+  await step(stop);
+  assert.equal(checks,1);
+  assert.deepEqual(pages,[]);
+  assert.equal(await db.prepare(`SELECT count(*) n FROM afdian_tasks WHERE state='paused' AND error='D1_LIMIT'
+    AND processed=0 AND cursor='' AND lease IS NULL AND budget_used=0`).first('n'),3);
+  await startImport(db,'all',true);
+  await Promise.all([step(),step()]);
+  assert.deepEqual(pages,[1]);
+  assert.equal(await db.prepare(`SELECT count(*) n FROM afdian_tasks WHERE state='paused' AND error='SYNC_DAILY_LIMIT'`).first('n'),3);
+  await assert.rejects(startImport(db,'orders'), {status:429,code:'SYNC_DAILY_LIMIT'});
+  await db.prepare('UPDATE afdian_tasks SET budget_day=budget_day-1').run();
+  await step();
+  assert.deepEqual(pages,[1], 'the UTC reset does not silently restart a paused job');
+  await startImport(db,'orders',true);
+  await step();
+  assert.deepEqual(pages,[1,2]);
+  assert.deepEqual(await db.prepare(`SELECT state,processed,budget_used FROM afdian_tasks WHERE kind='orders'`).first(),
+    {state:'done',processed:2,budget_used:1});
+});
+
 test('scheduled jobs recover recent members and backfill old mirror-only orders across batches', async t => {
   const { db, env } = await fixture(t);
   await migrateAll(db);
@@ -1057,12 +1179,16 @@ test('scheduled jobs recover recent members and backfill old mirror-only orders 
     VALUES (?,?,?,2,500,'老会员','','',0,'[]','[]',1,?)`);
   await db.batch(history.map((o, i) => insert.bind(o.out_trade_no, buyer, o.plan_id, i === 0 ? 0 : null)));
   const batches: string[][] = [];
+  const profiles: string[] = [];
   const worker = createWorker(async (url, init) => {
-    if (String(url).endsWith('/query-sponsor')) return Response.json({ ec: 200, data: { list: [{
-      user: { user_id: buyer, name: '老会员' }, sponsor_plans: [{plan_id: recent.plan_id, permanent: 1}],
-    }], total_page: 1 } });
-    assert.ok(String(url).endsWith('/query-order'));
     const params = JSON.parse(JSON.parse(String(init?.body)).params);
+    if (String(url).endsWith('/query-sponsor')) {
+      profiles.push(params.user_id);
+      return Response.json({ ec: 200, data: { list: [{
+        user: { user_id: buyer, name: '老会员' }, sponsor_plans: [{plan_id: recent.plan_id, permanent: 1}],
+      }], total_page: 1 } });
+    }
+    assert.ok(String(url).endsWith('/query-order'));
     if (params.page) return Response.json({ ec: 200, data: { list: [recent], total_page: 1 } });
     const ids = params.out_trade_no.split(',');
     batches.push(ids);
@@ -1080,9 +1206,12 @@ test('scheduled jobs recover recent members and backfill old mirror-only orders 
   await tick('* * * * *');
   const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
   assert.deepEqual((await response.json()).members.items, [{ name: '老***员', avatar: null, badge: 12 }]);
-  await db.prepare("UPDATE afdian_tasks SET updated_at=1 WHERE kind='missing'").run();
+  assert.equal(await db.prepare("SELECT state FROM afdian_tasks WHERE kind='sponsors'").first('state'),'idle');
+  await db.prepare("UPDATE afdian_tasks SET state='done',updated_at=1 WHERE kind IN ('missing','plans','sponsors')").run();
   await tick('*/15 * * * *');
   assert.equal(batches.length, 2, 'completed orders are not requested again');
+  assert.deepEqual(profiles,[buyer], 'only the new member needs an expiry lookup');
+  assert.equal(await db.prepare("SELECT count(*) n FROM afdian_tasks WHERE kind IN ('plans','sponsors') AND state='done' AND updated_at=1").first('n'),2);
   assert.equal(await db.prepare('SELECT count(*) n FROM purchases').first('n'), 0);
 });
 
@@ -1280,7 +1409,7 @@ test('history backfill is idempotent, retains zero-price orders and never delive
   await admin('syncStart',{kind:'orders'});
   await admin('syncPause',{kind:'orders'});
   await admin('syncStep');
-  assert.equal((await admin('syncInfo')).orders,2);
+  assert.equal((await admin('syncStats')).orders,2);
   await admin('syncStart',{kind:'orders',resume:true});
   const report = await admin('revenue',{start:timestamp,end:timestamp+86400});
   assert.equal(report.current.cents,1500);

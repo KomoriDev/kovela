@@ -12,6 +12,7 @@ import RankAdmin from "./components/RankAdmin.vue";
 import {
   Activity,
   ChartColumn,
+  Database,
   ClipboardList,
   FileKey,
   Gift,
@@ -35,6 +36,7 @@ import Records from "./components/ConsoleRecords.vue";
 import Delivery from "./components/ConsoleDelivery.vue";
 import Operations from "./components/ConsoleOperations.vue";
 import AfdianSync from "./components/AfdianSync.vue";
+import D1Usage, { type D1UsageResult } from "./components/D1Usage.vue";
 import Buyers from "./components/AfdianBuyers.vue";
 import Plans from "./components/AfdianPlans.vue";
 import AstroBoxRelay from "./components/AstroBoxRelay.vue";
@@ -43,6 +45,7 @@ import Revenue from "./components/AfdianRevenue.vue";
 const pages = [
   { id: "overview", title: "数据概览", icon: ChartColumn, group: "工作台" },
   { id: "health", title: "服务监控", icon: Activity },
+  { id: "d1", title: "D1 用量", icon: Database },
   { id: "sync", title: "账号与同步", icon: Cloud, group: "爱发电" },
   { id: "revenue", title: "收入分析", icon: Wallet },
   { id: "orders", title: "订单管理", icon: ClipboardList },
@@ -71,6 +74,7 @@ const client = useContext().kovela;
 const config = ref<PublicConfig>();
 const keyInput = ref("");
 const authenticatedKey = ref("");
+const usageOnly = ref<D1UsageResult>();
 const keyVisible = ref(false);
 const authenticating = ref(false);
 const issuing = ref(false);
@@ -119,20 +123,24 @@ function failure(cause: unknown) {
   if (cause instanceof KovelaError && cause.status === 401) logout();
   error.value = cause instanceof Error ? cause.message : "请求失败。";
 }
-async function login() {
+async function login(monitor = false) {
   if (authenticating.value) return;
   error.value = "";
   authenticating.value = true;
   try {
     const key = keyInput.value.trim();
-    await client.authorizeAdmin(key, request.signal);
-    const loaded = await client.getConfig(request.signal);
+    if (monitor) {
+      usageOnly.value = await client.admin<D1UsageResult>("d1Usage", {}, key, request.signal);
+      panel.value = "d1";
+    } else {
+      await client.authorizeAdmin(key, request.signal);
+      config.value = await client.getConfig(request.signal);
+      if (!productId.value && products.value[0])
+        productId.value = products.value[0].productId;
+    }
     authenticatedKey.value = key;
     keyInput.value = "";
     keyVisible.value = false;
-    config.value = loaded;
-    if (!productId.value && products.value[0])
-      productId.value = products.value[0].productId;
   } catch (cause) {
     failure(cause);
   } finally {
@@ -143,6 +151,7 @@ function logout() {
   request.abort();
   request = new AbortController();
   config.value = undefined;
+  usageOnly.value = undefined;
   productId.value = "";
   panel.value = "overview";
   authenticatedKey.value = "";
@@ -286,7 +295,7 @@ onBeforeUnmount(() => request.abort());
           alt=""
         />Kovela <small>Admin</small></a
       >
-      <nav v-if="authenticatedKey" aria-label="管理功能">
+      <nav v-if="authenticatedKey && !usageOnly" aria-label="管理功能">
         <template v-for="p in pages" :key="p.id">
           <small v-if="p.group">{{ p.group }}</small>
           <button
@@ -305,7 +314,7 @@ onBeforeUnmount(() => request.abort());
     <main>
       <h1>{{ authenticatedKey ? title : "管理后台" }}</h1>
       <p v-if="error" class="alert" role="alert">{{ error }}</p>
-      <form v-if="!authenticatedKey" class="gate card" @submit.prevent="login">
+      <form v-if="!authenticatedKey" class="gate card" @submit.prevent="login()">
         <div class="key">
           <label for="admin-key">管理员访问密钥</label>
           <input
@@ -331,6 +340,9 @@ onBeforeUnmount(() => request.abort());
         >
           {{ authenticating ? "验证中" : "验证密钥" }}
         </button>
+        <button type="button" :disabled="authenticating || !keyInput.trim()" @click="login(true)">
+          <Database :size="16" />仅查看 D1 用量
+        </button>
       </form>
       <KeepAlive v-else>
         <RankAdmin
@@ -340,7 +352,8 @@ onBeforeUnmount(() => request.abort());
         />
       </KeepAlive>
       <template v-if="authenticatedKey">
-        <AfdianSync v-if="panel === 'sync'" />
+        <D1Usage v-if="panel === 'd1'" :initial="usageOnly" />
+        <AfdianSync v-if="panel === 'sync'" @usage="navigate('d1')" />
         <Revenue v-if="panel === 'revenue'" />
         <Buyers v-if="panel === 'buyers'" />
         <Plans v-if="panel === 'plans'" @sync="navigate('sync')" />

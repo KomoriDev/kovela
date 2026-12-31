@@ -6,6 +6,7 @@ import { number, text } from "./console";
 import { HttpError } from "./http";
 import { revenue } from "./revenue";
 import { buyerBadge } from "./sponsors";
+import { IMPORT_DAILY_LIMIT } from "./afdian-sync";
 
 type Input = Record<string, unknown>;
 const customers = `WITH totals AS (
@@ -89,32 +90,28 @@ export async function creatorData(
   const query = text(b.query ?? "", 128, true);
   switch (action) {
     case "syncInfo": {
-      const [tasks, orders, stats, settings] = await db.batch<
-        Record<string, unknown>
-      >([
-        db.prepare(
-          "SELECT kind,state,processed,skipped,total,updated_at,error FROM afdian_tasks ORDER BY rowid",
-        ),
-        db.prepare(
-          `SELECT count(*) orders,count(*) FILTER(WHERE amount_cents IS NULL) missing,count(*) FILTER(WHERE created_at IS NULL) estimated FROM sales_orders WHERE payment_status=2`,
-        ),
-        db.prepare(
-          `SELECT (SELECT count(*) FROM afdian_sponsors) sponsors,(SELECT count(*) FROM afdian_plans) plans,(SELECT max(last_at) FROM api_metrics WHERE route='爱发电通知' AND status=200) webhook`,
-        ),
-        db.prepare(
-          "SELECT auto_sync,last_auto FROM afdian_settings WHERE id=1",
-        ),
+      const [tasks, settings] = await db.batch<Record<string, unknown>>([
+        db.prepare("SELECT kind,state,processed,skipped,total,updated_at,error FROM afdian_tasks ORDER BY rowid"),
+        db.prepare(`SELECT auto_sync,last_auto,
+          (SELECT coalesce(sum(budget_used),0) FROM afdian_tasks WHERE budget_day=unixepoch()/86400) AS used
+          FROM afdian_settings WHERE id=1`),
       ]);
       const uid = env.AFDIAN_USER_ID ?? "";
       return {
         configured: !!env.AFDIAN_TOKEN && /^[a-f0-9]{32}$/i.test(uid),
         account: uid ? uid.slice(0, 5) + "…" + uid.slice(-5) : "",
         tasks: tasks.results,
-        ...orders.results[0],
-        ...stats.results[0],
+        limit: IMPORT_DAILY_LIMIT,
         ...settings.results[0],
       };
     }
+    case "syncStats":
+      // Never include these historical aggregates in progress polling.
+      return db.prepare(`SELECT count(*) orders,count(*) FILTER(WHERE amount_cents IS NULL) missing,
+        count(*) FILTER(WHERE created_at IS NULL) estimated,
+        (SELECT count(*) FROM afdian_sponsors) sponsors,(SELECT count(*) FROM afdian_plans) plans,
+        (SELECT max(last_at) FROM api_metrics WHERE route='爱发电通知' AND status=200) webhook
+        FROM sales_orders WHERE payment_status=2`).first();
     case "syncSettings":
       return db
         .prepare(
@@ -123,6 +120,13 @@ export async function creatorData(
         .bind(number(b.enabled, 0, 1))
         .first();
     case "syncPause":
+      if (b.kind === "all") {
+        await db.batch([
+          db.prepare("UPDATE afdian_settings SET auto_sync=0 WHERE id=1"),
+          db.prepare("UPDATE afdian_tasks SET state='paused',updated_at=unixepoch() WHERE state='running'"),
+        ]);
+        return { ok: true };
+      }
       await db
         .prepare(
           `UPDATE afdian_tasks SET state='paused',updated_at=unixepoch() WHERE kind=? AND state='running'`,

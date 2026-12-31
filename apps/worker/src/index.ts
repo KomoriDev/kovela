@@ -6,6 +6,7 @@ import { activeNotices, audited, consoleData, measure, text } from './console';
 import { claim, generate } from './vouchers';
 import { importStep, orderSnapshot, scheduleImport, startImport, storeOrders, syncMembership } from './afdian-sync';
 import { creatorData, sendSupport } from './creator';
+import { canImport, d1Usage } from './d1-usage';
 import { publicSponsors, sponsorAvatar, sponsorCount } from "./sponsors";
 import { astroboxRelay, manageRelay } from "./astrobox";
 import AfdianService, {
@@ -32,6 +33,8 @@ export interface Env {
   LICENSE_SIGNING_SEED: string;
   WEBHOOK_TOKEN: string;
   ADMIN_KEY?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_ANALYTICS_TOKEN?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   AFDIAN_WEBHOOK_PUBLIC_KEY?: string;
@@ -588,7 +591,7 @@ export function createWorker(
         // Reporting is independent of delivery. A malformed analytics row must not stop order reconciliation.
         try {
           if (await env.DB.prepare('SELECT auto_sync FROM afdian_settings WHERE id=1').first('auto_sync')) {
-            await storeOrders(env.DB, orders, o => identifyProducts(products, o));
+            await storeOrders(env.DB, orders, o => identifyProducts(products, o), api);
             await env.DB.prepare('UPDATE afdian_settings SET last_auto=unixepoch() WHERE id=1').run();
           }
         } catch {
@@ -925,6 +928,10 @@ export function createWorker(
       }
     }
   }
+  function advanceImport(env: Env, api: AfdianService, products: ProductConfig[]) {
+    return importStep(env.DB, api, products, order => identifyProducts(products, order),
+      () => canImport(env, providerFetch));
+  }
   async function manage(
     env: Env,
     ctx: Context,
@@ -958,13 +965,17 @@ export function createWorker(
       case 'syncStep': {
         const api = provider(env,ctx);
         if (action==='syncStart') await startImport(db,text(b.kind),b.resume===true);
-        await importStep(db,api,products,o=>identifyProducts(products,o));
+        await advanceImport(env, api, products);
         return {ok:true};
       }
       case 'supportSend': {
         await limit(env,'support-send',10,60);
         return sendSupport(db,provider(env,ctx),b);
       }
+      case 'syncStats':
+        if (!await canImport(env, providerFetch))
+          throw new HttpError(429, 'D1_LIMIT', 'D1 用量达到保护阈值或监控暂时不可用，已停止历史统计。');
+        return creatorData(env,action,b,products,o=>identifyProducts(products,o));
       case 'syncInfo': case 'syncPause': case 'syncSettings': case 'buyers': case 'buyer':
       case 'buyerNote': case 'plans': case 'revenue': case 'replySave': case 'replyRemove':
         return creatorData(env,action,b,products,o=>identifyProducts(products,o));
@@ -1217,6 +1228,11 @@ export function createWorker(
       let difference = 0;
       for (let i = 0; i < expectedHash.length; i += 1) difference |= expectedHash.charCodeAt(i) ^ suppliedHash.charCodeAt(i);
       const authorized=!!supplied&&difference===0;
+      // A verified administrator must still be able to inspect usage when D1 rejects every query.
+      if (authorized && url.pathname === '/api/admin/d1Usage') {
+        await bodyOf(request);
+        return d1Usage(env, providerFetch);
+      }
       await limit(env,(authorized?'console:':'admin:')+await digest(request.headers.get('CF-Connecting-IP')??'local'),authorized?180:20,60);
       if (!authorized) throw new HttpError(401, 'ADMIN_AUTH', '管理员访问密钥不正确。');
       const action=url.pathname.slice('/api/admin/'.length);
@@ -1878,7 +1894,8 @@ export function createWorker(
     async fetch(request: Request,env: Env,ctx?:ExecutionContext){
       const start=Date.now();
       const response=await handle(request,env);
-      if(ctx && new URL(request.url).pathname.startsWith('/api/')&&request.method!=='OPTIONS')
+      const path = new URL(request.url).pathname;
+      if(ctx && path.startsWith('/api/') && path !== '/api/admin/d1Usage' && request.method !== 'OPTIONS')
         ctx.waitUntil(measure(env.DB,request,response.status,Date.now()-start).catch(()=>console.error('Kovela metrics write failed')));
       return response;
     },
@@ -1913,7 +1930,7 @@ export function createWorker(
           await reconcileOrders(env, api, products);
           await scheduleImport(env.DB);
         }
-        await importStep(env.DB, api, products, order => identifyProducts(products, order));
+        await advanceImport(env, api, products);
       } finally {
         await ctx.stop();
       }
