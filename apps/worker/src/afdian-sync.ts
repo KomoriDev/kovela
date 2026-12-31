@@ -132,16 +132,13 @@ function sponsorSnapshot(db: D1Database, row: Record<string, unknown>) {
   )
     return [];
   const avatar = clean(u.avatar, 1024);
-  const plans = Array.isArray(row.sponsor_plans)
-    ? row.sponsor_plans
-        .filter(object)
-        .map((p) => ({
-          id: clean(p.plan_id),
-          name: clean(p.name),
-          expires: timestamp(p.expire_time),
-          permanent: Number(p.permanent) === 1,
-        }))
-    : [];
+  const plans = (Array.isArray(row.sponsor_plans) ? row.sponsor_plans : []).filter(object);
+  const current = row.current_plan;
+  if (object(current) && current.plan_id) {
+    const index = plans.findIndex(p => p.plan_id === current.plan_id);
+    if (index === -1) plans.push(current);
+    else plans[index] = { ...plans[index], ...current };
+  }
   return [
     db
       .prepare(
@@ -160,7 +157,10 @@ function sponsorSnapshot(db: D1Database, row: Record<string, unknown>) {
         timestamp(row.first_pay_time ?? row.create_time),
         timestamp(row.last_pay_time),
         object(row.current_plan) ? clean(row.current_plan.name) : "",
-        JSON.stringify(plans),
+        JSON.stringify(plans.map(p => ({
+          id: clean(p.plan_id), name: clean(p.name),
+          expires: timestamp(p.expire_time), permanent: Number(p.permanent) === 1,
+        }))),
       ),
   ];
 }
@@ -173,16 +173,15 @@ export async function syncMembership(db: D1Database, api: AfdianService, order: 
   if (!statements.length) return;
   await db.batch(statements);
 
-  // query-order can omit the nickname. Don't wait for the daily profile import for a first-time member.
+  // A renewal extends the sponsor plan even when the buyer's profile is cached.
   const buyer = order.user_id.toLowerCase();
-  if (await db.prepare("SELECT 1 FROM afdian_sponsors WHERE buyer_id=?").bind(buyer).first()) return;
   try {
     const { list } = await api.sponsorPage(1, buyer);
-    const profile = list.find(({ user }) => object(user) && user.user_id === buyer);
+    const profile = list.find(({ user }) => object(user) && clean(user.user_id).toLowerCase() === buyer);
     if (profile) await db.batch(sponsorSnapshot(db, profile));
   } catch (error) {
     if (!(error instanceof AfdianError)) throw error;
-    // The verified membership is already saved. The profile sync can fill the avatar later.
+    // Keep the previous verified expiry until the next successful sponsor sync.
     console.warn("Afdian member profile unavailable", error.code);
   }
 }
@@ -383,7 +382,8 @@ export async function scheduleImport(db: D1Database) {
     .run();
   await db
     .prepare(
-      `UPDATE afdian_tasks SET state='running',processed=0,skipped=0,cursor='',total=NULL,error='',updated_at=unixepoch() WHERE kind IN ('sponsors','plans') AND state='done' AND updated_at<unixepoch()-86400`,
+      `UPDATE afdian_tasks SET state='running',processed=0,skipped=0,cursor='',total=NULL,error='',updated_at=unixepoch()
+       WHERE (kind='sponsors' AND state='idle') OR (kind IN ('sponsors','plans') AND state IN ('done','error') AND updated_at<unixepoch()-86400)`,
     )
     .run();
 }

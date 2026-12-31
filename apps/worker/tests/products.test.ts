@@ -1002,7 +1002,8 @@ test('verified membership webhooks update the badge immediately without issuing 
     if (String(input).endsWith('/query-sponsor')) {
       profiles.push(params.user_id);
       const user = { user_id: buyer, name: '新会员', avatar: 'https://pic1.afdiancdn.com/user/avatar.png' };
-      return Response.json({ ec: 200, data: { list: [{ user }] } });
+      const current_plan = { plan_id: member.plan_id, expire_time: Math.floor(Date.now()/1000)+86400 };
+      return Response.json({ ec: 200, data: { list: [{ user, current_plan }] } });
     }
     assert.ok(String(input).endsWith('/query-order'));
     return Response.json({ ec: 200, data: { list: confirmed.filter(o => o.out_trade_no === params.out_trade_no) } });
@@ -1028,9 +1029,11 @@ test('verified membership webhooks update the badge immediately without issuing 
   assert.equal(first.items[0].badge, 2);
   await notify(member);
   assert.deepEqual(await members(), first);
+  await db.prepare(`UPDATE afdian_sponsors SET plans=json_set(plans,'$[0].expires',unixepoch())`).run();
+  assert.deepEqual((await members()).items, [{name:'新***员',avatar:first.items[0].avatar}], 'expiry hides only the badge');
   await notify(renewal);
   assert.equal((await members()).items[0].badge, 6);
-  assert.deepEqual(profiles, [buyer]);
+  assert.ok(profiles.every(id => id === buyer));
   await db.prepare('INSERT INTO astrobox_plans VALUES(?,?,?)').bind(face.plan_id, '表盘', '').run();
   await notify(face);
   await notify(face);
@@ -1055,6 +1058,9 @@ test('scheduled jobs recover recent members and backfill old mirror-only orders 
   await db.batch(history.map((o, i) => insert.bind(o.out_trade_no, buyer, o.plan_id, i === 0 ? 0 : null)));
   const batches: string[][] = [];
   const worker = createWorker(async (url, init) => {
+    if (String(url).endsWith('/query-sponsor')) return Response.json({ ec: 200, data: { list: [{
+      user: { user_id: buyer, name: '老会员' }, sponsor_plans: [{plan_id: recent.plan_id, permanent: 1}],
+    }], total_page: 1 } });
     assert.ok(String(url).endsWith('/query-order'));
     const params = JSON.parse(JSON.parse(String(init?.body)).params);
     if (params.page) return Response.json({ ec: 200, data: { list: [recent], total_page: 1 } });
@@ -1071,6 +1077,7 @@ test('scheduled jobs recover recent members and backfill old mirror-only orders 
   await tick('* * * * *');
   assert.deepEqual(batches.map(ids => ids.length), [10, 1]);
   assert.deepEqual(batches.flat(), history.map(o => o.out_trade_no));
+  await tick('* * * * *');
   const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
   assert.deepEqual((await response.json()).members.items, [{ name: '老***员', avatar: null, badge: 12 }]);
   await db.prepare("UPDATE afdian_tasks SET updated_at=1 WHERE kind='missing'").run();
@@ -1103,7 +1110,8 @@ test('public thanks count paid members before app and watch face buyers, without
   ].map((o, i) => ({ ...o, out_trade_no: `2026122712345678${i}` }));
   const source = `https://pic1.afdiancdn.com/user/${history[0].user_id}/avatar/test.png`;
   const profiles = [
-    { user: { user_id: history[0].user_id, name: '新昵称', avatar: source } },
+    { user: { user_id: history[0].user_id, name: '新昵称', avatar: source }, sponsor_plans: [{ plan_id: member.plan_id, permanent: 1 }] },
+    { user: { user_id: history[6].user_id, name: '阿星星' }, sponsor_plans: [{ plan_id: member.plan_id, expire_time: Math.floor(Date.now()/1000)+3600 }] },
     { user: { user_id: history[2].user_id, name: '蓝天', avatar: 'https://pic.afdiancdn.com.example.org/avatar.png' } },
     { user: { user_id: history[13].user_id, name: '星', avatar: source } },
   ];
@@ -1186,6 +1194,9 @@ test('member badges expose only the highest reached milestone, not the exact pai
     (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type,member_months)
     VALUES (?1,?1,'member',2,500,?1,'','',0,'[]','[]',unixepoch(),0,?2)`);
   await db.batch(months.map((duration, i) => insert.bind(`${i}号`, duration)));
+  const planRow = db.prepare(`INSERT INTO afdian_sponsors(buyer_id,name,avatar,current_plan,plans,synced_at)
+    VALUES (?,'','','','[{"id":"member","permanent":true}]',unixepoch())`);
+  await db.batch(months.map((_, i) => planRow.bind(`${i}号`)));
   const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/sponsors'), env);
   const { members } = await response.json();
   assert.deepEqual(members.items, [1, 2, 3, 3, 6, 6, 12, 12, 24, 24].map((badge, i) => ({

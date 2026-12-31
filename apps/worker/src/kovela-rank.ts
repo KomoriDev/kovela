@@ -1,5 +1,5 @@
 import type { MemberBadge } from "@kovela/protocol";
-import { equipBadge, rankBadge } from "./sponsors";
+import { rankBadge, syncRankMembership } from "./sponsors";
 import { digest, HttpError, randomToken } from "./http";
 import { serveAvatar, updateAvatar } from "./rank-avatar";
 import { rankGame, rankGames, type Game } from "./rank-catalog";
@@ -51,6 +51,11 @@ export async function pruneRank(db: D1Database) {
   ]);
 }
 
+// ?1 is always the account-scoped proof, never the public terminal id.
+const manages = `(p.owner_hash=?1 OR EXISTS (
+  SELECT 1 FROM rank_managers m WHERE m.player=p.id AND m.owner_hash=?1
+))`;
+
 async function session(db: D1Database, body: Body, origin: string) {
   const { profile, ownerKey, terminalId } = body;
   if (
@@ -88,47 +93,101 @@ async function session(db: D1Database, body: Body, origin: string) {
   // D1 serializes the claim and the session insert in a single transaction.
   // A second terminal may compete and see `me`, but cannot replace the first
   // terminal's name, avatar, privacy settings or private game progress.
-  const [, , , linked] = await db.batch<SignedIn>([
+  const results = await db.batch<SignedIn & { secondary: number; linked: number; badge_hidden: number }>([
     db.prepare(`UPDATE rank_players SET account_hash=? WHERE owner_hash=? AND account_hash IS NULL
         AND NOT EXISTS (SELECT 1 FROM rank_players WHERE account_hash=?)`)
       .bind(account, owner, account),
     db.prepare(`INSERT INTO rank_players(id,account_hash,owner_hash,name,token_hash,expires_at)
         VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
       .bind(crypto.randomUUID(), account, owner, name, tokenHash, expiresAt),
-    db.prepare(`UPDATE rank_players SET name=?,token_hash=?,expires_at=?
-        WHERE account_hash=? AND owner_hash=? AND token_hash<>?`)
-      .bind(name, tokenHash, expiresAt, account, owner, tokenHash),
-    db.prepare(`SELECT id,name,hidden,avatar_hash,${rankBadge} AS badge,owner_hash=? AS can_manage
-        FROM rank_players p WHERE account_hash=?`)
-      .bind(owner, account),
-    db.prepare(`INSERT INTO rank_sessions(player,terminal_hash,token_hash,expires_at,can_manage)
-        SELECT id,?,?,?,owner_hash=? FROM rank_players WHERE account_hash=?
+    db.prepare(`UPDATE rank_players AS p SET name=?2,token_hash=?3,expires_at=?4
+        WHERE account_hash=?5 AND ${manages} AND token_hash<>?3`)
+      .bind(owner, name, tokenHash, expiresAt, account),
+    db.prepare(`INSERT INTO rank_sessions(player,terminal_hash,token_hash,expires_at,can_manage,owner_hash)
+        SELECT id,?2,?3,?4,${manages},?1 FROM rank_players p WHERE account_hash=?5
         ON CONFLICT(player,terminal_hash) DO UPDATE SET token_hash=excluded.token_hash,
-          expires_at=excluded.expires_at,can_manage=excluded.can_manage`)
-      .bind(terminal, tokenHash, expiresAt, owner, account),
+          expires_at=excluded.expires_at,can_manage=excluded.can_manage,owner_hash=excluded.owner_hash,
+          pairing_hash=NULL,pairing_until=NULL`)
+      .bind(owner, terminal, tokenHash, expiresAt, account),
+    ...syncRankMembership(db, tokenHash, profile.afdianUserId),
+    db.prepare(`SELECT id,name,hidden,badge_hidden,avatar_hash,${rankBadge} AS badge,${manages} AS can_manage,
+        p.owner_hash<>?1 AS secondary, EXISTS(SELECT 1 FROM rank_memberships WHERE player=p.id) AS linked
+        FROM rank_players p WHERE account_hash=?2`)
+      .bind(owner, account),
   ]);
-  const player = linked.results[0];
+  const player = results.at(-1)!.results[0];
   if (!player) throw new HttpError(503, "SERVICE_UNAVAILABLE", "无法创建排行榜会话。");
   if (player.can_manage) await updateAvatar(db, player, tokenHash, profile.avatarJpeg);
   return {
     token, expiresAt, player: publicPlayer(player, origin), trust: "claimed",
-    canManage: !!player.can_manage, hidden: !!player.hidden,
+    canManage: !!player.can_manage, paired: !!player.can_manage && !!player.secondary, hidden: !!player.hidden,
+    badgeLinked: player.can_manage ? !!player.linked : undefined,
+    badgeHidden: player.can_manage ? !!player.badge_hidden : undefined,
   };
 }
 
-async function authenticate(db: D1Database, request: Request) {
-  const token = /^Bearer ([a-f0-9]{64})$/.exec(
-    request.headers.get("Authorization") ?? "",
-  )?.[1];
-  if (!token) loginRequired();
+async function tokenHash(request: Request) {
+  const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("Authorization") ?? "")?.[1];
+  return token ? digest(token) : loginRequired();
+}
+
+async function authenticate(db: D1Database, request: Request, includeBadge = false) {
   const player = await db
     .prepare(
-      `SELECT p.id,p.name,p.hidden,p.avatar_hash,p.banned_until,s.can_manage FROM rank_sessions s
+      `SELECT p.id,p.name,p.hidden,p.avatar_hash,p.banned_until,s.can_manage
+       ${includeBadge ? `,${rankBadge} AS badge` : ""} FROM rank_sessions s
        JOIN rank_players p ON p.id=s.player WHERE s.token_hash=? AND s.expires_at>?`,
     )
-    .bind(await digest(token), Date.now())
+    .bind(await tokenHash(request), Date.now())
     .first<SignedIn>();
   return player ?? loginRequired();
+}
+
+async function ownerProof({ source, id, ownerKey }: Body) {
+  if (typeof source !== "string" || typeof id !== "string" ||
+      typeof ownerKey !== "string" || !/^[a-f0-9]{64}$/.test(ownerKey)) bad();
+  return digest(JSON.stringify([source, id, ownerKey]));
+}
+
+// A code locates an unprivileged session; it never authenticates a caller. The
+// new device has to prove possession of its own key again after approval.
+async function pairDevice(db: D1Database, request: Request, body: Body, headers: Headers) {
+  const caller = await tokenHash(request);
+  const now = Date.now();
+  if (request.method === "POST") {
+    const code = randomToken().slice(0, 10).toUpperCase();
+    const result = await db.prepare(`UPDATE rank_sessions SET pairing_hash=?,pairing_until=?
+      WHERE token_hash=? AND can_manage=0 AND expires_at>? AND owner_hash IS NOT NULL`)
+      .bind(await digest(code), now + 300_000, caller, now).run();
+    if (!result.meta.changes) loginRequired();
+    return Response.json({ code }, { headers });
+  }
+  // A bearer session by itself must never be exchangeable for permanent authority.
+  const proof = await ownerProof(body);
+  const player = await db.prepare(`SELECT p.id FROM rank_players p JOIN rank_sessions s ON p.id=s.player
+      WHERE p.owner_hash=? AND s.token_hash=? AND s.can_manage=1 AND s.expires_at>?
+      AND (s.owner_hash IS NULL OR s.owner_hash=p.owner_hash)`).bind(proof, caller, now).first<{ id: string }>();
+  if (!player) throw new HttpError(403, "PRIMARY_REQUIRED", "请在持有原始管理凭据的设备上操作。");
+  if (request.method === "DELETE") {
+    await db.batch([
+      db.prepare("DELETE FROM rank_managers WHERE player=?").bind(player.id),
+      db.prepare(`DELETE FROM rank_sessions WHERE player=? AND can_manage=1 AND owner_hash<>?`).bind(player.id, proof),
+      db.prepare(`UPDATE rank_sessions SET pairing_hash=NULL,pairing_until=NULL WHERE player=? AND pairing_hash IS NOT NULL`).bind(player.id),
+    ]);
+  } else {
+    if (typeof body.code !== "string" || !/^[A-F0-9]{10}$/.test(body.code)) bad();
+    const lookup = await digest(body.code);
+    const [grant] = await db.batch([
+      db.prepare(`INSERT INTO rank_managers(player,owner_hash)
+          SELECT player,owner_hash FROM rank_sessions WHERE player=? AND pairing_hash=? AND pairing_until>?
+          AND expires_at>? AND can_manage=0 AND owner_hash IS NOT NULL
+          ON CONFLICT DO NOTHING`).bind(player.id, lookup, now, now),
+      db.prepare(`UPDATE rank_sessions SET pairing_hash=NULL,pairing_until=NULL
+          WHERE player=? AND pairing_hash=?`).bind(player.id, lookup),
+    ]);
+    if (!grant.meta.changes) throw new HttpError(409, "INVALID_PAIRING", "配对码无效、已使用或已过期，请在新设备上重新生成。");
+  }
+  return new Response(null, { status: 204, headers });
 }
 
 async function progress(
@@ -445,35 +504,32 @@ export async function rankRequest(
   }
   if (method === "POST" && path === "/sessions")
     return json(await session(db, body, url.origin), 201);
+  if (path === "/players/me/pairing" && (method === "POST" || method === "PUT" || method === "DELETE"))
+    return pairDevice(db, request, body, headers);
   // Check a scoped backup before the plugin saves it. Verification alone must
   // not promote the current session, create a player, or change their profile.
   if (method === "POST" && path === "/players/me/verify-key") {
     const player = await authenticate(db, request);
-    const { source, id, ownerKey } = body;
-    if (typeof source !== "string" || typeof id !== "string" ||
-        typeof ownerKey !== "string" || !/^[a-f0-9]{64}$/.test(ownerKey)) bad();
-    const proof = await digest(JSON.stringify([source, id, ownerKey]));
-    const found = await db.prepare("SELECT 1 FROM rank_players WHERE id=? AND owner_hash=?")
-      .bind(player.id, proof).first();
+    const proof = await ownerProof(body);
+    const found = await db.prepare(`SELECT 1 FROM rank_players p WHERE p.id=?2 AND ${manages}`)
+      .bind(proof, player.id).first();
     if (!found) throw new HttpError(403, "INVALID_BACKUP", "管理凭据不匹配。");
     return new Response(null, { status: 204, headers });
   }
-  if (path === "/players/me" || path === "/players/me/badge") {
+  if (path === "/players/me") {
     const player = await authenticate(db, request);
     requireManager(player);
-    if (path === "/players/me/badge") {
-      if (method === "PUT") {
-        if (typeof body.orderNo !== "string" || !/^\d{16,32}$/.test(body.orderNo)) bad();
-        await equipBadge(db, player.id, body.orderNo);
-      } else if (method === "DELETE") {
-        await db.prepare("DELETE FROM rank_memberships WHERE player=?").bind(player.id).run();
-      } else bad();
-    } else if (method === "DELETE") {
+    if (method === "DELETE") {
       await db
         .prepare("DELETE FROM rank_players WHERE id=?")
         .bind(player.id)
         .run();
       return new Response(null, { status: 204, headers });
+    } else if (method === "PATCH" && body.afdianUserId !== undefined) {
+      await db.batch(syncRankMembership(db, await tokenHash(request), body.afdianUserId));
+    } else if (method === "PATCH" && typeof body.badgeHidden === "boolean") {
+      await db.prepare("UPDATE rank_players SET badge_hidden=? WHERE id=?")
+        .bind(Number(body.badgeHidden), player.id).run();
     } else if (method === "PATCH") {
       if (typeof body.hidden !== "boolean") bad();
       const hidden = Number(body.hidden);
@@ -494,9 +550,13 @@ export async function rankRequest(
       ]);
       player.hidden = hidden;
     } else if (method !== "GET") bad();
-    player.badge = await db.prepare(`SELECT ${rankBadge} AS badge FROM rank_players p WHERE p.id=?`)
-      .bind(player.id).first<MemberBadge>("badge");
-    return json({ ...publicPlayer(player, url.origin), hidden: !!player.hidden });
+    const status = await db.prepare(`SELECT ${rankBadge} AS badge, p.badge_hidden,
+      EXISTS(SELECT 1 FROM rank_memberships WHERE player=p.id) AS linked FROM rank_players p WHERE p.id=?`)
+      .bind(player.id).first<{ badge: MemberBadge | null; linked: number; badge_hidden: number }>();
+    if (!status) loginRequired();
+    player.badge = status.badge;
+    return json({ ...publicPlayer(player, url.origin), hidden: !!player.hidden,
+      badgeLinked: !!status.linked, badgeHidden: !!status.badge_hidden });
   }
   const match = /^\/games\/([^/]+)(.*)$/.exec(path);
   if (match) {
@@ -513,12 +573,13 @@ export async function rankRequest(
       );
     }
     if (method === "POST" && route === "/scores:batch") {
-      const player = await authenticate(db, request);
+      const player = await authenticate(db, request, true);
       if (player.banned_until > Date.now() / 1000)
         throw new HttpError(403, 'SCORES_BLOCKED', '该账号已暂停提交排行榜成绩。');
       // A hidden player's private best must not leak through a score receipt.
       if (player.hidden) requireManager(player);
-      return json(await submit(db, player.id, game, body.scores));
+      const receipt = await submit(db, player.id, game, body.scores);
+      return json({ ...receipt, badge: player.hidden ? undefined : player.badge ?? undefined });
     }
     if ((method === "PUT" || method === "GET") && route === "/progress/me") {
       const player = await authenticate(db, request);

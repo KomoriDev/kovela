@@ -80,6 +80,7 @@ test("a webhook that never arrives is backfilled by the 15-minute order sweep", 
       const found: unknown = list.find((order) => order.out_trade_no === params.out_trade_no);
       return Response.json({ ec: 200, data: { list: found ? [found] : [] } });
     }
+    if (String(input).endsWith('/query-sponsor')) return Response.json({ ec: 200, data: { list: [], total_page: 1 } });
     assert.ok(String(input).endsWith("/send-msg"));
     messages.push(params.recipient + "\n" + params.content);
     return Response.json({ ec: 200, data: {} });

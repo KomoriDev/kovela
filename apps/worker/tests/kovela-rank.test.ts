@@ -328,32 +328,87 @@ const record = (id: string, value: number, deviceModel?: unknown) => ({
   clientId: id.padEnd(16, "_"), board: "classic", value, achievedAt: Date.now(), deviceModel,
 });
 
-test("membership badges need both a management session and a paid membership, not a matching nickname", async t => {
-  const { db, call, worker, env } = await ranking(t);
-  const login = (id: string, key: string) => call("/sessions", "POST", {
-    profile: { source: "host", id, name: "同名玩家", badge: 24 }, ownerKey: key.repeat(64),
+function sponsorPlan(db: D1Database, buyer: string, plans: unknown[]) {
+  return db.prepare(`INSERT INTO afdian_sponsors(buyer_id,name,avatar,current_plan,plans,synced_at)
+    VALUES(?,'会员','','',?,unixepoch()) ON CONFLICT(buyer_id) DO UPDATE SET plans=excluded.plans`)
+    .bind(buyer, JSON.stringify(plans)).run();
+}
+
+test("automatic membership distinguishes an unavailable binding from unlinked, changed and non-member accounts", async t => {
+  const { db, call } = await ranking(t);
+  const buyer = "f".repeat(32), other = "b".repeat(32), app = "c".repeat(32);
+  const order = db.prepare(`INSERT INTO afdian_orders
+    (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type,member_months)
+    VALUES (?1,?1,'plan',2,500,'同名玩家','','',0,'[]','[]',unixepoch(),?2,?3)`);
+  await db.batch([order.bind(buyer,0,12),order.bind(other,0,3),order.bind(app,1,24)]);
+  for (const id of [buyer, other, app]) await sponsorPlan(db, id, [{ id:'plan', permanent:true }]);
+  const login = (afdianUserId?: string | null, key='a') => call('/sessions', 'POST', {
+    profile: { id:'first', name:'玩家', source:'host', afdianUserId }, ownerKey:key.repeat(64),
   }, undefined, 201);
-  const owner = await login("first", "a");
-  const sync = await login("first", "b");
-  const other = await login("other", "c");
-  const orderNo = "20261227000000001", renewal = "20261227000000002", app = "20261227000000003";
+  assert.equal((await login(app)).player.badge, undefined);
+  const first = await login(buyer.toUpperCase());
+  assert.equal(first.player.badge, 12);
+  assert.ok(!JSON.stringify(first).includes(buyer));
+  const unavailable = await login();
+  assert.equal(unavailable.player.badge, 12);
+  const sync = await login(other, 'b');
+  assert.equal(sync.canManage, false);
+  assert.equal(sync.player.badge, 12);
+  assert.equal(sync.badgeLinked, undefined);
+  await call('/players/me', 'PATCH', { afdianUserId:null }, sync.token, 403);
+  await call('/players/me', 'PATCH', { badgeHidden:true }, sync.token, 403);
+  await call('/players/me', 'PATCH', { afdianUserId:'invalid' }, unavailable.token, 400);
+  assert.equal((await call('/players/me', 'GET', undefined, unavailable.token)).badge, 12);
+  assert.equal((await call('/players/me', 'PATCH', { afdianUserId:other }, unavailable.token)).badge, 3);
+  assert.equal((await login(null)).player.badge, undefined);
+  assert.equal((await login()).badgeLinked, false);
+  assert.equal((await login(buyer)).player.badge, 12);
+});
+
+test("membership is automatic, private, independently hideable and never grants management", async t => {
+  const { db, call, worker, env } = await ranking(t);
   const buyer = "7".repeat(32);
+  const login = (id: string, key: string) => call("/sessions", "POST", {
+    profile: { source: "host", id, name: "同名玩家", badge: 24, afdianUserId: buyer }, ownerKey: key.repeat(64),
+  }, undefined, 201);
+  const orderNo = "20261227000000001", renewal = "20261227000000002", app = "20261227000000003";
   const order = db.prepare(`INSERT INTO afdian_orders
     (order_no,buyer_id,plan_id,payment_status,amount_cents,buyer_name,title,remark,redeemed,skus,matches,synced_at,product_type,member_months)
     VALUES (?,?,'plan',2,500,'同名玩家','','',0,'[]','[]',unixepoch(),?,?)`);
   await db.batch([order.bind(orderNo, buyer, 0, 2), order.bind(app, buyer, 1, 24)]);
-  const path = "/players/me/badge";
-  assert.equal(owner.player.badge, undefined);
-  await call(path, "PUT", { orderNo }, sync.token, 403);
-  await call(path, "PUT", { orderNo: app }, owner.token, 409);
-  const equipped = await call(path, "PUT", { orderNo }, owner.token);
-  assert.deepEqual(equipped, { ...owner.player, hidden: false, badge: 2 });
-  assert.deepEqual(await call(path, "PUT", { orderNo }, owner.token), equipped);
-  await call(path, "PUT", { orderNo }, other.token, 409);
-  await call(path, "DELETE", undefined, sync.token, 403);
-  await call(melon + "/scores:batch", "POST", { scores: [record("a", 60, "Band 10")] }, owner.token);
+  assert.equal((await login('first','a')).player.badge, undefined);
+  await sponsorPlan(db, buyer, [{ id: 'plan', expires: Math.floor(Date.now()/1000) + 86400 }]);
+  const owner = await login("first", "a");
+  const other = await login("other", "c");
+  assert.equal(owner.player.badge, 2);
+  assert.equal(other.player.badge, undefined);
+  assert.equal(other.badgeLinked, false);
+  const upload = () => call(melon + "/scores:batch", "POST", { scores: [record("a", 60, "Band 10")] }, owner.token);
+  assert.equal((await upload()).badge, 2);
   await call(melon + "/scores:batch", "POST", { scores: [record("b", 50, "Band 10")] }, other.token);
+  const visibility = (badgeHidden: boolean) => call('/players/me','PATCH',{badgeHidden},owner.token);
+  const hidden = await visibility(true);
+  assert.equal(hidden.hidden, false);
+  assert.equal(hidden.badgeHidden, true);
+  assert.equal(hidden.badge, undefined);
+  assert.equal((await upload()).badge, undefined);
+  const visibleScores = await call(melonList);
+  assert.equal(visibleScores.total, 2);
+  assert.equal(visibleScores.entries[0].player.badge, undefined);
+  assert.equal((await call('/players/me','PATCH',{afdianUserId:buyer},owner.token)).badgeHidden, true);
+  assert.equal((await visibility(false)).badge, 2);
+  await sponsorPlan(db, buyer, [{id:'plan',expires:1}, {id:'other',permanent:true}]);
+  const expired = await call('/players/me', 'GET', undefined, owner.token);
+  assert.equal(expired.badge, undefined);
+  assert.equal(expired.badgeLinked, true);
+  assert.equal((await upload()).badge, undefined);
+  assert.equal((await call(melonList)).entries[0].player.badge, undefined);
+  const syncLogin = await login('first', 'd');
+  assert.equal(syncLogin.badgeLinked, undefined);
+  assert.equal(syncLogin.player.badge, undefined);
+  await sponsorPlan(db, buyer, [{id:'plan',expires: Math.floor(Date.now()/1000) + 86400}]);
   await order.bind(renewal, buyer, 0, 4).run();
+  assert.equal((await upload()).badge, 6);
   const page = await call(melonList);
   assert.deepEqual(page.entries.map(e => e.player), [{ ...owner.player, badge: 6 }, other.player]);
   assert.equal((await call(melonList + "?deviceModel=Band+10&period=day")).entries[0].player.badge, 6);
@@ -379,9 +434,9 @@ test("membership badges need both a management session and a paid membership, no
   await db.prepare("UPDATE rank_players SET mask_avatar=0 WHERE id=?").bind(owner.player.id).run();
   assert.equal((await call("/players/me", "PATCH", {hidden:true}, owner.token)).badge, undefined);
   assert.equal((await call(melonList)).total, 1);
-  await call(path, "DELETE", undefined, owner.token);
+  await call('/players/me', 'PATCH', {afdianUserId:null}, owner.token);
   assert.equal((await call("/players/me", "PATCH", {hidden:false}, owner.token)).badge, undefined);
-  await call(path, "PUT", { orderNo }, other.token);
+  assert.equal((await call('/players/me','PATCH',{afdianUserId:buyer},other.token)).badge,2);
   await call("/players/me", "DELETE", undefined, other.token, 204);
   assert.equal(await db.prepare("SELECT count(*) n FROM rank_memberships").first("n"), 0);
 });
@@ -441,6 +496,83 @@ test("one account across terminals: shared ranks, independent sessions, separate
   await call("/players/me","DELETE",undefined,restored.token,204);
   for (const token of [a.token,renewed.token,upgrade.token,restored.token]) await call(melonList,"GET",undefined,token,401);
   assert.equal(await db.prepare("SELECT count(*) AS n FROM rank_sessions WHERE player=?").bind(a.player.id).first("n"),0);
+});
+
+const pairing = "/players/me/pairing";
+const ownerProof = (digit: string, id = "pair") => ({ source: "host", id, ownerKey: digit.repeat(64) });
+
+async function pairingClient(t: TestContext) {
+  const { call, db } = await ranking(t);
+  const login = (key: string, id = "pair", terminal = key) => call("/sessions", "POST", {
+    profile: { source: "host", id, name: "同一昵称" },
+    ownerKey: key.repeat(64), terminalId: terminal.repeat(64),
+  }, undefined, 201);
+  const owner = await login("a");
+  const next = await login("b");
+  const request = async () => (await call(pairing, "POST", {}, next.token)).code as string;
+  const approve = (code: string, expected = 204) =>
+    call(pairing, "PUT", { ...ownerProof("a"), code }, owner.token, expected);
+  return { call, db, login, owner, next, request, approve };
+}
+
+test("pairing grants one installation after fresh proof, revocation also invalidates its backups", async t => {
+  const { call, db, login, owner, next, request, approve } = await pairingClient(t);
+  const progress = melon + "/progress/me";
+  await call(progress, "PUT", { baseRev: 0, data: { level: 5 }, updatedAt: 1 }, owner.token);
+  const code = await request();
+  assert.match(code, /^[A-F0-9]{10}$/);
+  await approve(code);
+  await approve(code, 409);
+  await call(progress, "GET", undefined, next.token, 403);
+  const fresh = await login("b");
+  assert.equal(fresh.canManage, true);
+  assert.equal(fresh.paired, true);
+  assert.equal((await call(progress, "GET", undefined, fresh.token)).data.level, 5);
+  const other = await login("c");
+  assert.equal(other.canManage, false);
+  const pending = (await call(pairing, "POST", {}, other.token)).code;
+  await call(pairing, "PUT", { ...ownerProof("b"), code: pending }, fresh.token, 403);
+  await call(pairing, "DELETE", ownerProof("b"), fresh.token, 403);
+  await call("/players/me/verify-key", "POST", ownerProof("b"), other.token, 204);
+  const fromBackup = await login("b", "pair", "d");
+  assert.equal(fromBackup.canManage, true);
+  await call(pairing, "DELETE", ownerProof("a"), owner.token, 204);
+  await approve(pending, 409);
+  for (const token of [fresh.token, fromBackup.token]) await call(progress, "GET", undefined, token, 401);
+  await call("/players/me/verify-key", "POST", ownerProof("b"), other.token, 403);
+  assert.equal((await login("b")).canManage, false);
+  assert.equal((await call(progress, "GET", undefined, owner.token)).data.level, 5);
+  const second = (await call(pairing, "POST", {}, other.token)).code;
+  await approve(second);
+  await call("/players/me", "DELETE", undefined, owner.token, 204);
+  assert.equal(await db.prepare("SELECT count(*) n FROM rank_managers").first("n"), 0);
+});
+
+test("pairing requires both original key and session, never a nickname or another account's code", async t => {
+  const { call, owner, next, login, request, approve } = await pairingClient(t);
+  const stranger = await login("a", "different");
+  const code = await request();
+  await call(pairing, "POST", {}, undefined, 401);
+  await call(pairing, "PUT", { ...ownerProof("a", "different"), code }, stranger.token, 409);
+  await call(pairing, "PUT", { ...ownerProof("a"), code }, next.token, 403);
+  await call(pairing, "PUT", { ...ownerProof("b"), code }, owner.token, 403);
+  await approve("BAD", 400);
+  await approve(code);
+  assert.equal((await login("b")).canManage, true);
+  assert.equal((await login("b", "different")).canManage, false);
+});
+
+test("expired, replaced and signed-out pairing requests cannot be authorized", async t => {
+  const { db, request, login, approve } = await pairingClient(t);
+  const old = await request();
+  const current = await request();
+  await approve(old, 409);
+  await db.prepare("UPDATE rank_sessions SET pairing_until=1 WHERE pairing_hash IS NOT NULL").run();
+  await approve(current, 409);
+  const last = await request();
+  assert.equal((await login("b")).canManage, false);
+  await approve(last, 409);
+  assert.equal((await login("b")).canManage, false);
 });
 
 test("an existing owner can claim their old record but a namesake cannot", async (t) => {
@@ -700,7 +832,7 @@ test("rank avatars: session, public board, privacy, replacement and removal", as
   const renewed = await login();
   assert.deepEqual(renewed.player.avatar, avatar);
   const me = await call("/players/me", "GET", undefined, renewed.token);
-  assert.deepEqual(me, { ...renewed.player, hidden: false });
+  assert.deepEqual(me, { ...renewed.player, hidden: false, badgeLinked: false, badgeHidden: false });
   const game = "/games/com.komoridev.watermelon";
   await call(game + "/scores:batch", "POST", { scores: [{
     clientId: "clientID12345678", board: "classic", value: 11, achievedAt: Date.now(),

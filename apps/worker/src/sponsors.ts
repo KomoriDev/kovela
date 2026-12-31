@@ -3,14 +3,20 @@ import { HttpError } from "./http";
 
 export const sponsorAvatarSource = /^https:\/\/[\w.-]+\.afdiancdn\.com\//i;
 const avatarPrefix = "/api/sponsors/avatars/";
-const badgeTier = `CASE
+// Lifetime paid months determine tier, but a matching, currently valid plan
+// must exist. Check the clock at read time, even between sponsor refreshes.
+const badgeTier = `CASE WHEN max(active_member)=1 THEN CASE
   WHEN sum(member_months) >= 24 THEN 24 WHEN sum(member_months) >= 12 THEN 12
   WHEN sum(member_months) >= 6 THEN 6 WHEN sum(member_months) >= 3 THEN 3
-  WHEN sum(member_months) >= 2 THEN 2 WHEN count(*) > 0 THEN 1 END`;
+  WHEN sum(member_months) >= 2 THEN 2 ELSE 1 END END`;
 
 // Only count verified Afdian purchases. A sponsor profile alone can be a redemption.
 const classified = `WITH classified AS (
         SELECT o.order_no, o.buyer_id, o.buyer_name, o.member_months,
+          EXISTS (SELECT 1 FROM afdian_sponsors s, json_each(s.plans) plan
+            WHERE s.buyer_id=o.buyer_id AND json_extract(plan.value,'$.id')=o.plan_id
+            AND (json_extract(plan.value,'$.permanent')=1 OR
+              (json_type(plan.value,'$.expires')='integer' AND json_extract(plan.value,'$.expires')>unixepoch()))) AS active_member,
           CASE
             WHEN o.matches <> '[]' THEN 1
             WHEN p.plan_id IS NOT NULL AND (p.sku_ids = '' OR EXISTS (
@@ -29,21 +35,29 @@ function badgeFor(buyer: string) {
   return `(${classified} SELECT ${badgeTier} FROM classified WHERE buyer_id=${buyer} AND tier=2)`;
 }
 export const buyerBadge = badgeFor("i.buyer_id");
-export const rankBadge = `CASE WHEN p.mask_name=0 AND p.mask_avatar=0 THEN
+export const rankBadge = `CASE WHEN p.badge_hidden=0 AND p.mask_name=0 AND p.mask_avatar=0 THEN
   (SELECT ${badgeFor("link.buyer_id")} FROM rank_memberships link WHERE link.player=p.id) END`;
 
-export async function equipBadge(db: D1Database, player: string, orderNo: string) {
-  // Only server-verified paid member orders qualify. An order proves neither rank
-  // ownership nor permission to replace another player's existing association.
-  const result = await db.prepare(`${classified}
-    INSERT INTO rank_memberships(player,buyer_id)
-    SELECT ?,buyer_id FROM classified WHERE order_no=? AND tier=2
-    ON CONFLICT(player) DO UPDATE SET buyer_id=excluded.buyer_id
-      WHERE rank_memberships.buyer_id=excluded.buyer_id
-    ON CONFLICT(buyer_id) DO NOTHING RETURNING player`)
-    .bind(player, orderNo).first();
-  if (!result) throw new HttpError(409, "BADGE_UNAVAILABLE",
-    "请使用已同步的实付会员订单。若已绑定其他账号，请先在原账号摘下徽章。");
+// A host binding is a display hint, never proof of player ownership. Keep the
+// existing link on lookup failure, and never take another player's membership.
+export function syncRankMembership(db: D1Database, tokenHash: string, binding: unknown) {
+  if (binding === undefined) return [];
+  if (binding !== null && (typeof binding !== "string" || !/^[a-f0-9]{32}$/i.test(binding)))
+    throw new HttpError(400, "BAD_REQUEST", "爱发电账号格式不正确。");
+  const buyer = binding?.toLowerCase() ?? null;
+  const manager = `SELECT player FROM rank_sessions WHERE token_hash=?1 AND can_manage=1 AND expires_at>?2`;
+  const now = Date.now();
+  const statements = [db.prepare(`DELETE FROM rank_memberships
+      WHERE player=(${manager}) AND buyer_id IS NOT ?3`).bind(tokenHash, now, buyer)];
+  if (buyer) {
+    statements.push(db.prepare(`${classified}
+      INSERT INTO rank_memberships(player,buyer_id)
+      SELECT player,?3 FROM (${manager}) AS manager
+      WHERE NOT EXISTS (SELECT 1 FROM rank_memberships WHERE player=manager.player)
+        AND EXISTS (SELECT 1 FROM classified WHERE buyer_id=?3 AND tier=2 AND active_member=1)
+      ON CONFLICT DO NOTHING`).bind(tokenHash, now, buyer));
+  }
+  return statements;
 }
 
 export function sponsorCount(db: D1Database) {
@@ -58,7 +72,8 @@ export async function publicSponsors(db: D1Database) {
       `${classified}, buyers AS (
         SELECT buyer_id, max(tier) tier, max(buyer_name) order_name,
           ${badgeTier} badge
-        FROM (SELECT buyer_id, buyer_name, tier, CASE WHEN tier=2 THEN member_months END AS member_months
+        FROM (SELECT buyer_id, buyer_name, tier, CASE WHEN tier=2 THEN member_months END AS member_months,
+          CASE WHEN tier=2 THEN active_member END AS active_member
           FROM classified WHERE tier IS NOT NULL) GROUP BY buyer_id
       ), names AS (
         SELECT tier, badge, coalesce(nullif(s.name, ''), order_name) nickname,
@@ -69,7 +84,7 @@ export async function publicSponsors(db: D1Database) {
         CASE WHEN length(nickname) > 2 THEN substr(nickname, -1) ELSE '' END END AS masked
       FROM names ORDER BY masked COLLATE NOCASE`,
     )
-    .all<{ tier: 1 | 2; badge: MemberBadge; masked: string | null; avatar_key: string | null }>();
+    .all<{ tier: 1 | 2; badge: MemberBadge | null; masked: string | null; avatar_key: string | null }>();
 
   const members: SponsorGroup = { items: [], anonymous: 0 };
   const buyers: SponsorGroup = { items: [], anonymous: 0 };
@@ -83,7 +98,7 @@ export async function publicSponsors(db: D1Database) {
       name: masked,
       avatar: avatar_key ? avatarPrefix + avatar_key : null,
     };
-    if (tier === 2) person.badge = badge;
+    if (tier === 2 && badge !== null) person.badge = badge;
     group.items.push(person);
   }
   return { members, buyers };
