@@ -7,7 +7,9 @@
   "scripts": {
     "dev": "pnpm --filter @kovela/web dev",
     "dev:worker": "pnpm --filter @kovela/worker dev",
+    "dev:plugin": "pnpm --filter @kovela/astrobox-web dev",
     "build": "pnpm brand:build && pnpm --filter @kovela/web build && pnpm --filter @kovela/worker build",
+    "build:plugin:web": "pnpm --filter @kovela/astrobox-web build",
     "build:plugin": "pnpm brand:build && python plugins/astrobox/package.py",
     "build:rank": "pnpm build:plugin",
     "prepare:rank": "node packages/kovela-rank/scripts/vendor.mjs ../billiard ../angrybirds ../watermelon && node scripts/prepare-rank.mjs",

@@ -1,0 +1,22 @@
+{
+  "name": "@kovela/astrobox-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "pnpm typecheck && vite build",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@astrobox/plugin-v5": "file:../vendor/astrobox-plugin-v5",
+    "lucide-vue-next": "^1.0.0",
+    "vue": "^3.5.21"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.1",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.5",
+    "vite-plugin-singlefile": "2.3.4",
+    "vue-tsc": "^3.0.6"
+  }
+}
