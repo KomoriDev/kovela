@@ -69,7 +69,7 @@ export const games: Game[] = [
     description:
       "骑着薄荷鹿冲进兽群，在空中按住屏幕换骑。让岩角牛撞开树桩，骑流金狐吸来金币，再把驯服的伙伴带回牧场开园。仅支持小米手环 9 Pro、10 / NFC、10 Pro、11 / NFC 的部分固件，请先安装匹配的 Kern 内核。",
     facts: ["3D 跑酷", "7 种坐骑", "需 Kern 内核", "最远骑行榜"],
-    pricing: "¥4.99",
+    pricing: "付费",
     purchase: {
       label: "爱发电支持",
       url: "https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f",

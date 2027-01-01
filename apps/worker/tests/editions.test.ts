@@ -249,14 +249,14 @@ test("云野飞骑：无型号订单只解锁本作，按实付金额入账且�
   env.PRODUCTS = await configuredProducts();
   const id = "com.komoridev.skyherd", device = "1".repeat(64);
   const no = order(buyer, [], "9a33ee28060d11f2b3e0525400c8052f");
-  orders[no].total_amount = "4.99";
+  orders[no].total_amount = "3.99";
   const { items } = await ok("/api/orders/lookup", { orderNo: no });
   assert.deepEqual(items.map((item: { productId: string }) => item.productId), [id]);
   const issued = await ok("/api/activate", activateBody(items[0], device, id));
   const license = verifyLicense(issued.licenseToken, publicKey, id, device);
   assert.ok(license);
   assert.equal(license.edition, undefined);
-  assert.equal(await db.prepare("SELECT amount_cents FROM purchases WHERE order_no=?").bind(no).first("amount_cents"), 499);
+  assert.equal(await db.prepare("SELECT amount_cents FROM purchases WHERE order_no=?").bind(no).first("amount_cents"), 399);
   await rejected("/api/activate", activateBody(await lookup(no, id), "2".repeat(64), id), 409, "DEVICE_BOUND");
 });
 

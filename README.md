@@ -43,7 +43,7 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏、表盘与授权服务�
 | `../tank-turmoil` | 坦克动荡，需激活 |
 | `../landlord` | 斗地主，按型号出售：普通版、联机版，见[型号](#型号付费档位) |
 | `../minicraft` | Minicraft 腕上版，单一商品，含单机冒险和离线同图挑战；已签发的设备授权仍有效 |
-| `../rodeo-stampede` | 云野飞骑，[¥4.99 买断](https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f)，需安装匹配的 Kern 内核，激活后可离线骑行 |
+| `../rodeo-stampede` | 云野飞骑，[一次性买断](https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f)，需安装匹配的 Kern 内核，激活后可离线骑行 |
 | `../breakout` | 打砖块，经典、弹射两种玩法，免费 |
 | `../tic-tac-toe` | 游击井字棋，推棋解谜，免费，包名 `com.komoridev.tictacgo` |
 | `../projectile` | 抛，完全免费，不接入激活 |
