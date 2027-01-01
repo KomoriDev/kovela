@@ -4,7 +4,7 @@
 
 ## 上线与联调
 
-从仓库根目录运行 `pnpm --filter @kovela/worker db:local` 后用 `pnpm dev:worker` 联调。插件设置里的 `local` 是手机本地模式，不是本地 Worker。部署前迁移至 `0025_rank_badge_visibility.sql`，其中 0013 初始化原三款游戏。用 `GET /games` 确认启用的榜单后，再在 AstroBox 开启上传。每台设备都需要实际验证一次从激活或换肤切回榜单的互联注册。
+从仓库根目录运行 `pnpm --filter @kovela/worker db:local` 后用 `pnpm dev:worker` 联调。插件设置里的 `local` 是手机本地模式，不是本地 Worker。部署前迁移至 `0028_skyherd_distance.sql`，其中 0013 初始化原三款游戏，0028 新增云野飞骑的最远骑行榜，不覆盖已在后台登记的配置。用 `GET /games` 确认启用的榜单后，再在 AstroBox 开启上传。每台设备都需要实际验证一次从激活或换肤切回榜单的互联注册。
 
 ## 接口
 

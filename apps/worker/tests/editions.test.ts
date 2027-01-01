@@ -238,12 +238,32 @@ test("型号按 SKU 名称或 sku_id 匹配，型号写进签名许可证，没�
   );
 });
 
-test("Minicraft 下线型号：原设备可重领同一许可证，新订单不需要选择型号", async (t) => {
-  const { env, ok, rejected, lookup, activateBody } = await fixture(t);
+async function configuredProducts(): Promise<ProductConfig[]> {
   const path = fileURLToPath(new URL("../wrangler.jsonc", import.meta.url));
   const { config } = parseConfigFileTextToJson(path, await readFile(path, "utf8"));
+  return config.vars.PRODUCTS;
+}
+
+test("云野飞骑：无型号订单只解锁本作，按实付金额入账且绑定首台手环", async (t) => {
+  const { db, env, ok, rejected, lookup, activateBody } = await fixture(t);
+  env.PRODUCTS = await configuredProducts();
+  const id = "com.komoridev.skyherd", device = "1".repeat(64);
+  const no = order(buyer, [], "9a33ee28060d11f2b3e0525400c8052f");
+  orders[no].total_amount = "4.99";
+  const { items } = await ok("/api/orders/lookup", { orderNo: no });
+  assert.deepEqual(items.map((item: { productId: string }) => item.productId), [id]);
+  const issued = await ok("/api/activate", activateBody(items[0], device, id));
+  const license = verifyLicense(issued.licenseToken, publicKey, id, device);
+  assert.ok(license);
+  assert.equal(license.edition, undefined);
+  assert.equal(await db.prepare("SELECT amount_cents FROM purchases WHERE order_no=?").bind(no).first("amount_cents"), 499);
+  await rejected("/api/activate", activateBody(await lookup(no, id), "2".repeat(64), id), 409, "DEVICE_BOUND");
+});
+
+test("Minicraft 下线型号：原设备可重领同一许可证，新订单不需要选择型号", async (t) => {
+  const { env, ok, rejected, lookup, activateBody } = await fixture(t);
   const id = "com.komoridev.minicraft", device = "1".repeat(64), second = "2".repeat(64);
-  const product = (config.vars.PRODUCTS as ProductConfig[]).find((p) => p.productId === id);
+  const product = (await configuredProducts()).find((p) => p.productId === id);
   assert.ok(product);
   const paid = order(buyer, [{ sku_id: "old-full", name: "联机版", count: 1 }], product.planIds[0]);
   const activate = async (no: string, target: string) =>

@@ -357,6 +357,9 @@ button {
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
 }
+.art[data-cover-layout="text-left"] .badge {
+  inset: auto 10px 10px auto;
+}
 .shine {
   position: absolute;
   inset: 0;

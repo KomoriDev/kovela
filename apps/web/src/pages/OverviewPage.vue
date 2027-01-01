@@ -241,7 +241,7 @@ useGsap(root, (context) => {
           </h2>
         </div>
         <p class="lede games-lede" data-reveal>
-          去河边钓鱼，还是和朋友开一桌？点选下方图标，查看截图和安装方式。
+          骑着薄荷鹿冲上云峰，去河边钓鱼，还是和朋友开一桌？点选图标，查看截图和安装方式。
         </p>
       </div>
       <nav class="game-index" aria-label="游戏与表盘目录" data-reveal>
@@ -557,7 +557,7 @@ useGsap(root, (context) => {
 }
 .game-index {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: clamp(8px, 1.2vw, 18px);
   margin-top: clamp(24px, 3vw, 42px);
 }
@@ -593,6 +593,15 @@ useGsap(root, (context) => {
   grid-column: 3;
   grid-row: 1 / 3;
   color: var(--accent);
+}
+@media (min-width: 1200px) {
+  .game-index {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .game-index a {
+    gap: 4px 10px;
+    padding: 16px;
+  }
 }
 @media (max-width: 760px) {
   .game-index a {

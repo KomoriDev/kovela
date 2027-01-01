@@ -86,7 +86,7 @@ test("admin publishes multiple boards, enforces limits and can pause without los
     boards: [board, { ...board, id: "extra", name: "挑战" }] };
   await admin(undefined, 401, "");
   await admin(draft, 401, "d".repeat(64));
-  assert.equal((await admin()).games.length, 3);
+  const initial = (await call("/games")).games;
   for (const change of [{ id: "invalid" }, { boards: [board, board] },
     { boards: [{ ...board, id: "../" }] }, { boards: [{ ...board, min: 11 }] },
     { boards: [{ ...board, max: 2.5 }] }, { boards: [{ ...board, enabled: false }] }]) {
@@ -116,7 +116,7 @@ test("admin publishes multiple boards, enforces limits and can pause without los
   await call(list, "GET", undefined, undefined, 404);
   assert.equal((await submit()).results[1].reason, "UNKNOWN_BOARD");
   const paused = await admin({ ...edited, enabled: false });
-  assert.equal((await call("/games")).games.length, 3);
+  assert.deepEqual((await call("/games")).games, initial);
   await call(base + "/scores:batch", "POST", {}, token, 404);
   assert.deepEqual((await admin()).games.at(-1), paused);
   await admin({ ...paused, enabled: true, boards: game.boards });
@@ -130,6 +130,7 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   assert.deepEqual(games.map((g) => g.id).sort(), [
     "com.komoridev.angrybirds",
     "com.komoridev.billiard",
+    "com.komoridev.skyherd",
     "com.komoridev.watermelon",
   ]);
   const game = "/games/com.komoridev.watermelon";
@@ -164,6 +165,7 @@ test("Kovela Rank: plugin contract on real local D1", async (t) => {
   for (const [pkg, board, max] of [
     ["billiard", "snooker", 147],
     ["angrybirds", "stars", 192],
+    ["skyherd", "distance", 999999999],
   ] as const) {
     const base = "/games/com.komoridev." + pkg;
     const posted = await call(

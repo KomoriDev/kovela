@@ -61,6 +61,33 @@ export function astroboxUrl(productId: string): string {
 
 export const games: Game[] = [
   {
+    id: "skyherd",
+    productId: "com.komoridev.skyherd",
+    name: "云野飞骑",
+    word: "SKY HERD",
+    tagline: "松手起跳，套住下一位伙伴。",
+    description:
+      "骑着薄荷鹿冲进兽群，在空中按住屏幕换骑。让岩角牛撞开树桩，骑流金狐吸来金币，再把驯服的伙伴带回牧场开园。仅支持小米手环 9 Pro、10 / NFC、10 Pro、11 / NFC 的部分固件，请先安装匹配的 Kern 内核。",
+    facts: ["3D 跑酷", "7 种坐骑", "需 Kern 内核", "最远骑行榜"],
+    pricing: "¥4.99",
+    purchase: {
+      label: "爱发电支持",
+      url: "https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f",
+    },
+    cover: "/games/skyherd/cover.webp",
+    coverLayout: "text-left",
+    logo: "/games/skyherd/logo.png",
+    frame: "port",
+    shots: [
+      { src: "/games/skyherd/screenshot2.png", caption: "草甸 · 空中换骑" },
+      { src: "/games/skyherd/screenshot3.png", caption: "驯服 · 流金狐" },
+      { src: "/games/skyherd/screenshot6.png", caption: "牧场 · 开园收门票" },
+    ],
+    tint: "#e6f3ff",
+    accent: "#145de0",
+    accent2: "#087f76",
+  },
+  {
     id: "angrybirds",
     productId: "com.komoridev.angrybirds",
     name: "愤怒的小鸟",

@@ -90,6 +90,13 @@
         "planIds": ["d3f7f2eceb3411f1938a5254001e7c00"],
         "skuIds": [],
       },
+      {
+        "productId": "com.komoridev.skyherd",
+        "productName": "云野飞骑",
+        "purchaseUrl": "https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f",
+        "planIds": ["9a33ee28060d11f2b3e0525400c8052f"],
+        "skuIds": [],
+      },
     ],
     "AFDIAN_USER_ID": "9c2257f6628d11edb5e652540025c377",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAEyF9L78iJGDnnH2",

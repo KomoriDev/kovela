@@ -113,7 +113,7 @@ function card(item: CatalogItem, index: number): HTMLElement {
     },
     h(
       "div",
-      { class: "art" },
+      { class: "art", "data-cover-layout": item.coverLayout },
       // Lazy images in a sideways scroller inside an iframe may never be fetched.
       h("img", {
         src: `/astrobox/covers/${item.id}.webp`,

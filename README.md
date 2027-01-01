@@ -43,6 +43,7 @@ Kovela 是为小米 Vela 穿戴设备打造的小游戏、表盘与授权服务�
 | `../tank-turmoil` | 坦克动荡，需激活 |
 | `../landlord` | 斗地主，按型号出售：普通版、联机版，见[型号](#型号付费档位) |
 | `../minicraft` | Minicraft 腕上版，单一商品，含单机冒险和离线同图挑战；已签发的设备授权仍有效 |
+| `../rodeo-stampede` | 云野飞骑，[¥4.99 买断](https://afdian.com/item/9a33ee28060d11f2b3e0525400c8052f)，需安装匹配的 Kern 内核，激活后可离线骑行 |
 | `../breakout` | 打砖块，经典、弹射两种玩法，免费 |
 | `../tic-tac-toe` | 游击井字棋，推棋解谜，免费，包名 `com.komoridev.tictacgo` |
 | `../projectile` | 抛，完全免费，不接入激活 |
@@ -71,8 +72,9 @@ Kovela 插件和官网 `/rank` 默认显示全部型号，可按游戏、周期�
 | 口袋台球 | 单人斯诺克清台，1 至 147 分 | `snooker` |
 | 愤怒的小鸟 | 经典 40 关与太空 24 关总星数，1 至 192 星 | `stars` |
 | 合成大西瓜 | 单局最高分 | `classic` |
+| 云野飞骑 | 单局最远骑行距离，单位为米 | `distance` |
 
-三款均取个人最高值，手环看总榜，插件还能切周榜、日榜。排行榜不上传三款游戏存档。AstroBox 提供的是账号资料而非签名登录证明，成绩也来自手环，只适合娱乐排行，不用于验证购买或发奖。
+各榜均取个人最高值，手环看总榜，插件还能切周榜、日榜。排行榜不上传游戏存档。AstroBox 提供的是账号资料而非签名登录证明，成绩也来自手环，只适合娱乐排行，不用于验证购买或发奖。
 
 ### 排行榜管理
 
@@ -90,14 +92,14 @@ Kovela 插件和官网 `/rank` 默认显示全部型号，可按游戏、周期�
 - **原设备无法使用或准备卸载**：需事先从原设备的「管理凭据与备份」单独备份管理凭据。文件包含未加密密钥，请保存在插件目录外的私人安全位置。新设备在「我的 → 获取管理权限 → 管理凭据恢复」导入。仅凭相同账号不能恢复管理权限。
 
 ```bash
-pnpm prepare:rank     # 同步三款游戏的 SDK 和服务，台球保留自定义榜单页面
+pnpm prepare:rank     # 同步四款游戏的 SDK，云野飞骑保留自己的榜单服务和页面，台球保留自己的页面
 pnpm test:rank-games  # 需要相邻游戏仓库，检查生成一致性、型号切换和离线缓存
 pnpm build:plugin     # V5 预览包 plugins/astrobox/dist/beta/Kovela.abp，不替换商店包
 pnpm test             # 包含手环库、真实本地 D1 测试
 cargo test --manifest-path plugins/astrobox/Cargo.toml
 ```
 
-复用现有 `kovela` Worker 和 D1 绑定 `DB`，无需额外 KV 或 R2。先应用 D1 迁移至 `0025_rank_badge_visibility.sql`，再部署官网、Worker 与插件。旧游戏仍可使用文字榜；要显示徽章，需运行 `pnpm prepare:rank` 同步手环 SDK、图片与页面后重新打包游戏。旧游戏若仍以占位值查询同型号榜，更新插件后可在原设备点「同步成绩」触发历史最佳补录。详见[部署与接口](plugins/astrobox/rank-docs/api.md)和[互联协议](plugins/astrobox/rank-docs/protocol.md)。
+复用现有 `kovela` Worker 和 D1 绑定 `DB`，无需额外 KV 或 R2。先应用 D1 迁移至 `0028_skyherd_distance.sql`，再部署官网、Worker 与插件。旧游戏仍可使用文字榜；要显示徽章，需运行 `pnpm prepare:rank` 同步手环 SDK、图片与页面后重新打包游戏。云野飞骑的徽章由游戏目录下的 `npm run prepare:kovela` 同步。旧游戏若仍以占位值查询同型号榜，更新插件后可在原设备点「同步成绩」触发历史最佳补录。详见[部署与接口](plugins/astrobox/rank-docs/api.md)和[互联协议](plugins/astrobox/rank-docs/protocol.md)。
 
 ## 本地开发
 
@@ -505,8 +507,8 @@ cargo test --manifest-path plugins/astrobox/Cargo.toml --locked --lib
 共享激活代码只在 `packages/vela/src/` 修改，不要直接编辑各应用的 `src/activation/index.js`：
 
 ```bash
-pnpm prepare:vela   # 生成 ../billiard、../tank-turmoil、../angrybirds、../landlord、../minicraft 的激活代码
-pnpm build:vela     # 生成后依次构建这四个应用
+pnpm prepare:vela   # 为口袋台球、坦克动荡、愤怒的小鸟、斗地主、Minicraft、云野飞骑生成激活代码
+pnpm build:vela     # 生成后依次构建上述应用（Minicraft 单独构建）
 ```
 
 `prepare:vela` 也可以带路径参数，只生成指定的应用。合成大西瓜的免费通信模块从 `../kovela-watermelon` 的 `wearable/src/` 生成，不经过这里。

@@ -10,6 +10,7 @@ pub(crate) const PRODUCTS: &[(&str, &str)] = &[
     // 由服务端签发、手环解读；离线导入只做路由检查，不关心型号。
     ("com.komoridev.landlord", "斗地主"),
     ("com.komoridev.minicraft", "Minicraft 腕上版"),
+    ("com.komoridev.skyherd", "云野飞骑"),
 ];
 
 pub(crate) fn product_name(product_id: &str) -> Option<&'static str> {
