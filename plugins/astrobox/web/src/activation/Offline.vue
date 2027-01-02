@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
-  ArrowRight, Check, ClipboardPaste, Copy, ExternalLink, FileUp, Fingerprint,
+  ArrowRight, Check, Circle, CircleCheck, ClipboardPaste, Copy, ExternalLink, FileUp, Fingerprint,
   KeyRound, LoaderCircle, RotateCcw, Send, Watch,
 } from 'lucide-vue-next'
 import { useActivation, useOrderDraft } from '../activation'
@@ -37,14 +37,6 @@ watch([() => local.value?.importing, deviceReady, () => a.value.phase === 'compl
 
 async function replaceLicense(method: 'offline.file' | 'offline.paste' | 'activation.reset') {
   if (await act(method) !== undefined) license.value = ''
-}
-
-function selectProduct(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const productId = select.value
-  // Rust 同意切换前，界面仍然对应原来的许可证和设备。
-  select.value = local.value!.productId
-  void act('offline.select', { productId })
 }
 </script>
 
@@ -102,12 +94,17 @@ function selectProduct(event: Event) {
                 placeholder="16～32 位数字" :disabled="locked" />
             </label>
           </template>
-          <label class="field">
-            {{ local.importing ? '许可证对应的应用' : '要激活的应用' }}
-            <select class="input" :value="local.productId" :disabled="locked" @change="selectProduct">
-              <option v-for="item in local.products" :key="item.productId" :value="item.productId">{{ item.productName }}</option>
-            </select>
-          </label>
+          <div class="field">
+            <span id="offline-product-label">{{ local.importing ? '许可证对应的应用' : '要激活的应用' }}</span>
+            <div class="products" role="group" aria-labelledby="offline-product-label">
+              <button v-for="item in local.products" :key="item.productId" class="btn" :disabled="locked"
+                :aria-pressed="local.productId === item.productId"
+                @click="local.productId !== item.productId && act('offline.select', { productId: item.productId })">
+                <CircleCheck v-if="local.productId === item.productId" /><Circle v-else />
+                <span>{{ item.productName }}</span>
+              </button>
+            </div>
+          </div>
           <template v-if="local.importing">
             <div class="row tools">
               <button class="btn compact" :disabled="locked" @click="replaceLicense('offline.paste')">
@@ -162,6 +159,14 @@ header, .tools { flex-wrap: wrap; }
 .steps [aria-current] span, .steps svg { color: var(--accent); background: var(--accent-soft); }
 h2 svg { color: var(--accent); }
 .tools .btn { flex: 1 0 auto; }
+.products { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.products .btn { justify-content: flex-start; gap: 6px; padding: 8px 10px; text-align: left; border: 1px solid var(--line); }
+.products svg { width: 16px; height: 16px; color: var(--muted); }
+.products [aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.products [aria-pressed='true'] svg { color: inherit; }
+@media (min-width: 580px) {
+  .products { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 .code { min-height: 6em; height: auto; font-family: ui-monospace, monospace; resize: vertical; word-break: break-all; }
 .code[readonly] { font-size: 14px; }
 [role='alert'] { color: var(--danger); }

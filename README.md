@@ -500,7 +500,8 @@ cargo test --manifest-path plugins/astrobox/Cargo.toml --locked --lib
 
 - 根目录的 [`index.txt`](index.txt) 列出存放 `manifest.json` 的目录（`plugins/astrobox/dist/kovela`）；空行和 `#` 开头的行会被忽略。
 - 上游仓库的 `index.txt` 里登记的入口是 `https://raw.githubusercontent.com/KomoriDev/kovela/refs/heads/main/`。
-- [`plugin.yml`](.github/workflows/plugin.yml) 默认仅上传预览包。正式发布前核对 SDK 许可、对应源码、商店实装的 Web 入口和持久化目录。完成真机验收后，同步提高 `manifest.json`、`Cargo.toml` 和 `Cargo.lock` 的版本，在 `main` 手动运行工作流并填写一致的正式版本号（必须高于当前商店版本，不接受预发布版）。
+- 正式发布前核对 SDK 许可、对应源码、商店实装的 Web 入口和持久化目录。完成真机验收后，同步提高 `manifest.json`、`Cargo.toml` 和 `Cargo.lock` 的版本并推送到 `main`。[`plugin.yml`](.github/workflows/plugin.yml) 测试和打包通过后，若正式版本号高于商店版本，就自动更新插件源。其他分支、拉取请求、同版、旧版和预发布版仅生成预览包。
+- 也可在 `main` 手动运行工作流，填写与源码一致且高于商店版本的正式版本号；留空仅生成预览包。
 
 ## 手环应用
 

@@ -65,7 +65,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version != ''
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_version != ''))
     needs: package
     permissions:
       contents: write
@@ -81,8 +81,12 @@ jobs:
         env:
           VERSION: ${{ inputs.publish_version }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION=$(jq -r .version plugins/astrobox/manifest.json)
+          fi
           python3 plugins/astrobox/package.py --publish-store "$VERSION"
           git add -- plugins/astrobox/dist/kovela
+          if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: publish Kovela $VERSION"

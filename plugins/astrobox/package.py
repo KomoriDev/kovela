@@ -136,18 +136,25 @@ def build_preview(manifest):
 
 
 def stable_version(version):
-    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version),
-            "只允许发布正式版本")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+        return None
     return tuple(map(int, version.split(".")))
 
 
 def publish_store(manifest, version):
     # 发布仅提升本次工作流已验证的归档，不在有写权限的任务中重新安装依赖或构建。
-    require(os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-            os.getenv("GITHUB_REF") == "refs/heads/main", "只能在 main 上手动发布")
+    event = os.getenv("GITHUB_EVENT_NAME")
+    require(event in ("push", "workflow_dispatch") and os.getenv("GITHUB_REF") == "refs/heads/main",
+            "只能在 main 推送或手动运行时发布")
     require(version == manifest["version"], "确认版本与插件版本不一致")
-    current = read_json(STORE / "manifest.json")
-    require(stable_version(version) > stable_version(current["version"]), "发布版本必须高于商店版本")
+    current = stable_version(read_json(STORE / "manifest.json")["version"])
+    require(current is not None, "商店版本号无效")
+    candidate = stable_version(version)
+    if event == "push" and (candidate is None or candidate <= current):
+        print(f"{version} 不是更高的正式版本，仅保留预览包")
+        return
+    require(candidate is not None, "只允许发布正式版本")
+    require(candidate > current, "发布版本必须高于商店版本")
     index = (ROOT.parents[1] / "index.txt").read_text(encoding="utf-8").splitlines()
     require("plugins/astrobox/dist/kovela" in index, "插件源索引缺少正式目录")
     archive = PREVIEW / ARCHIVE
@@ -160,7 +167,7 @@ def publish_store(manifest, version):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--publish-store", metavar="VERSION", help="仅限主分支手动发布正式版")
+    parser.add_argument("--publish-store", metavar="VERSION", help="仅限主分支发布正式版")
     args = parser.parse_args()
     source_manifest = validate_sources()
     if args.publish_store is None:
